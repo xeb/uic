@@ -356,14 +356,52 @@ impl VncClient {
         Ok(())
     }
 
-    pub async fn type_text(&mut self, text: &str, submit: bool) -> Result<()> {
+    pub async fn clear_field(&mut self) -> Result<()> {
+        const SUPER_L: u32 = 0xffeb; // macOS Command
+        const CTRL_L: u32 = 0xffe3;  // Linux/Windows Ctrl
+        // Select all on macOS (Cmd+A), delete, and also send Backspace bursts as fallback
+        self.key_event(true, SUPER_L).await?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        self.press_keysym(b'a' as u32).await?;
+        self.key_event(false, SUPER_L).await?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        self.press_keysym(0xff08).await?; // Backspace
+
+        self.key_event(true, CTRL_L).await?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        self.press_keysym(b'a' as u32).await?;
+        self.key_event(false, CTRL_L).await?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        self.press_keysym(0xff08).await?; // Backspace
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        Ok(())
+    }
+
+    pub async fn type_text(&mut self, text: &str, clear: bool, submit: bool) -> Result<()> {
+        const SHIFT_L: u32 = 0xffe1;
+        if clear {
+            self.clear_field().await?;
+        }
         for ch in text.chars() {
+            let needs_shift =
+                ch.is_ascii_uppercase() || "!@#$%^&*()_+{}|:\"<>?~".contains(ch);
             let ks = ch as u32;
-            self.press_keysym(ks).await?;
+            if needs_shift {
+                self.key_event(true, SHIFT_L).await?;
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                self.press_keysym(ks).await?;
+                self.key_event(false, SHIFT_L).await?;
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            } else {
+                self.press_keysym(ks).await?;
+            }
         }
         if submit {
+            tokio::time::sleep(Duration::from_millis(60)).await;
             self.press_key_name("Enter").await?;
         }
+        // Give proxied WebSocket/ARD links time to flush the final keystroke before exit
+        tokio::time::sleep(Duration::from_millis(120)).await;
         Ok(())
     }
 

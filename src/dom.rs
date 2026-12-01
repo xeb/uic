@@ -338,6 +338,7 @@ pub async fn extract_snapshot(cdp: &CdpClient) -> Result<PageSnapshot> {
                 }
             }
         }
+        cdp.detach_session(&sid).await;
     }
 
     Ok(snap)

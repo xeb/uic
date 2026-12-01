@@ -1,10 +1,11 @@
-# `uic` — Fast, Resilient UI Control CLI
+# `uic` — Fast, Session-Based, Resilient UI Control CLI
 
 A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser (via CDP) or remote desktop (via VNC/RFB 3.8) using the **Gemini Decisions API (`gemini-decision-1`)**.
 
 ## Why `gemini-decision-1`?
 - **Speed (~150–250ms):** Single forward pass, **0 output tokens**, no JSON generation or prose parsing.
 - **UI-Change Resilience:** Zero hardcoded CSS/XPath selectors. Every step extracts live visible actionable DOM + Shadow DOM + iframe elements, overlays Set-of-Mark badges `[1]..[N]` in-memory onto a JPEG screenshot (zero DOM mutation), and evaluates `target` (`choice`) + `blocked` (`noul`) in one request.
+- **Session-First Architecture:** Keeps a **single persistent browser-level CDP WebSocket** (or VNC connection) alive across CLI calls via a lightweight local Unix-socket daemon (`uic session start`) or interactive/JSONL shell (`uic shell`). Works cleanly with Chrome's `chrome://inspect/#remote-debugging` toggle (which returns 404 on `/json/list` and prompts on every new WebSocket connection) with **only one approval prompt per session**.
 - **Calibrated Confidence:** Low-confidence decisions automatically escalate fidelity, scroll, dismiss blocking modals, or fail cleanly rather than mis-clicking.
 - **Pure Rust Dependencies:** Zero native C/OpenSSL library dependencies, zero Node/Python runtimes — only standard crates from crates.io.
 
@@ -13,25 +14,75 @@ A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser 
 ```bash
 export GEMINI_API_KEY="your-key"
 cargo build --release
+```
 
-# Launch local non-headless Chrome (auto-falls back to Xvfb if DISPLAY is unset)
-./target/release/uic --url https://example.com inspect --screenshot-out /tmp/annotated.jpg
+### 1. Session Mode (Recommended — works with `chrome://inspect/#remote-debugging`)
 
-# Launch using your default Google Chrome profile (saved passwords, cookies & sessions)
-./target/release/uic --use-default-profile --url https://app.example.com click "Dashboard"
+Enable remote debugging in your running Chrome at `chrome://inspect/#remote-debugging`, then start a persistent `uic` session:
 
-# Attach to an already-running Chrome started with --remote-debugging-port=9222
-./target/release/uic --cdp-url http://127.0.0.1:9222 click "Sign In button"
-./target/release/uic --cdp-url http://127.0.0.1:9222 type "Email input" "ada@example.com" --submit
-./target/release/uic --cdp-url http://127.0.0.1:9222 assert "User dashboard is visible"
+```bash
+# Attach via Chrome's DevToolsActivePort browser WebSocket (triggers Chrome's "Allow" prompt ONCE)
+./target/release/uic session start --auto-connect
 
-# Run a multi-step YAML/JSON recipe
+# Or start a managed headless/Xvfb Chrome session
+./target/release/uic session start --url https://app.example.com
+
+# Or attach to a classic --remote-debugging-port Chrome (or explicit ws://.../devtools/browser/...)
+./target/release/uic session start --cdp-url http://127.0.0.1:9222
+
+# Subsequent commands automatically reuse the active "default" session over a single WebSocket:
+./target/release/uic open https://app.example.com
+./target/release/uic inspect --screenshot-out /tmp/annotated.jpg
+./target/release/uic click "Sign In button"
+./target/release/uic type "Email input" "ada@example.com" --submit
+./target/release/uic assert "User dashboard is visible"
+./target/release/uic screenshot -o /tmp/page.jpg --annotate
+./target/release/uic eval "document.title"
+
+# Manage tabs over the SAME WebSocket (zero additional Chrome prompts):
+./target/release/uic tabs
+./target/release/uic tab new https://example.com
+./target/release/uic tab select 1
+./target/release/uic tab close 2
+
+# Inspect or stop sessions (stopping an attached session leaves your Chrome running):
+./target/release/uic session status
+./target/release/uic session list
+./target/release/uic session stop
+```
+
+Multiple named sessions are supported via `--name` / `--session` (or `UIC_SESSION`):
+
+```bash
+./target/release/uic session start --name work --auto-connect
+./target/release/uic --session work tabs
+./target/release/uic session stop --name work
+```
+
+### 2. Interactive / Piped Single-Process Shell (`uic shell`)
+
+```bash
+# Interactive REPL (reuses an active session daemon, or add --direct to hold a single in-process connection)
+./target/release/uic shell --direct --auto-connect
+
+# Machine-readable JSON Lines (stdin -> stdout) over one persistent connection
+printf '{"op":"open","url":"https://example.com"}\n{"op":"eval","expression":"document.title"}\n' \
+  | ./target/release/uic shell --jsonl --direct --auto-connect
+```
+
+### 3. Persistent VNC Sessions & One-Shot Mode
+
+```bash
+# Persistent VNC session (holds one TCP/WebSocket RFB 3.8 connection across calls)
+./target/release/uic session start --vnc --vnc-url vnc://127.0.0.1:5900
+./target/release/uic vnc screenshot -o /tmp/desktop.jpg
+./target/release/uic vnc click "System Settings icon"
+./target/release/uic vnc type "hello" --clear --submit
+./target/release/uic session stop --name vnc
+
+# One-shot mode still works anytime (pass --no-session to bypass an active default session)
+./target/release/uic --no-session --url https://example.com inspect
 ./target/release/uic run workflow.yaml --json
-
-# Control a remote desktop over VNC (direct TCP or WebSocket RFB 3.8)
-./target/release/uic vnc --vnc-url vnc://127.0.0.1:5900 screenshot -o /tmp/desktop.jpg
-./target/release/uic vnc --vnc-url vnc://127.0.0.1:5900 click "System Settings icon"
-./target/release/uic vnc --vnc-url ws://127.0.0.1:6080/websockify assert "Terminal window is open"
 ```
 
 ### Example Recipe (`workflow.yaml`)
@@ -55,7 +106,9 @@ steps:
 | --- | --- |
 | `GEMINI_API_KEY` | API key for the Gemini Decisions API |
 | `UIC_DECISIONS_URL` | Optional custom Decisions API endpoint |
-| `UIC_CDP_URL` | Default Chrome DevTools endpoint (e.g. `http://127.0.0.1:9222`) |
+| `UIC_SESSION` | Default named persistent session to target |
+| `UIC_SESSION_DIR` | Override directory for session Unix sockets & logs (default: `$XDG_RUNTIME_DIR/uic`) |
+| `UIC_CDP_URL` | Default Chrome DevTools endpoint (`ws://...`, `http://127.0.0.1:9222`, or `DevToolsActivePort` path) |
 | `UIC_CHROME_PATH` | Explicit path to the Chrome executable |
 | `UIC_VNC_URL` | Default VNC endpoint (`vnc://host:port` or `ws://...`) |
 | `UIC_VNC_HOST` | Optional `host` query parameter for WebSocket VNC proxies |
@@ -63,7 +116,8 @@ steps:
 ## Integration Tests
 
 ```bash
-# Fast deterministic tests (real non-headless Chrome + CDP + DOM/Vision + Mock Decisions API)
+# Fast deterministic tests (unit tests, real Chrome + CDP + DOM/Vision + Mock Decisions API,
+# persistent browser/VNC sessions, 404 /json/list single-WS proxy, tab management, and JSONL shell)
 cargo test
 
 # Live E2E tests against real gemini-decision-1 (includes UI drift + latency breakdown)

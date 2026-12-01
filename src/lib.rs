@@ -4,15 +4,20 @@ pub mod decisions;
 pub mod dom;
 pub mod error;
 pub mod recipe;
+pub mod session;
 pub mod tasks;
 pub mod vision;
 pub mod vnc;
 
-pub use browser::{BrowserConfig, BrowserHandle};
-pub use cdp::CdpClient;
+pub use browser::{BrowserConfig, BrowserHandle, DevToolsActivePort};
+pub use cdp::{CdpClient, PageInfo, PageTarget};
 pub use decisions::DecisionsClient;
 pub use error::{Result, UicError};
 pub use recipe::{Recipe, RecipeReport, RecipeStep};
+pub use session::{
+    SessionBackend, SessionEnvelope, SessionError, SessionKind, SessionMetadata, SessionRequest,
+    SessionResponse, SessionStatus,
+};
 pub use tasks::{AssertOutcome, ChoiceOutcome, StepTiming, TaskConfig, TaskOutcome, TaskRunner};
 pub use vnc::{VncAssertOutcome, VncChoiceOutcome, VncClickOutcome, VncClient};
 

@@ -1,24 +1,49 @@
 use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
+use uic::dom::PageSnapshot;
+use uic::session::{
+    self, ServeTarget, SessionBackend, SessionEnvelope, SessionMetadata, SessionRequest,
+    SessionResponse, SessionStatus, DEFAULT_BROWSER_SESSION, DEFAULT_VNC_SESSION,
+};
 use uic::{
-    dom, vision, vnc, BrowserConfig, DecisionsClient, Recipe, TaskConfig, UicError, UicSession,
-    VncClient,
+    vnc, BrowserConfig, BrowserHandle, PageTarget, Recipe, TaskConfig, UicError, VncClient,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "uic",
     version,
-    about = "Fast, UI-change-resilient browser control CLI powered by Chrome CDP + Gemini Decisions API"
+    about = "Fast, session-based, UI-change-resilient browser & VNC control CLI powered by Chrome CDP + Gemini Decisions API"
 )]
 struct Cli {
-    /// Attach to an existing Chrome DevTools endpoint (e.g. http://127.0.0.1:9222)
+    /// Target a named persistent session (default: auto-use running "default" / "vnc" session if active)
+    #[arg(long, env = "UIC_SESSION", global = true)]
+    session: Option<String>,
+
+    /// Bypass any running persistent session and run one-shot
+    #[arg(long, global = true)]
+    no_session: bool,
+
+    /// Auto-attach to an already-running Chrome via DevToolsActivePort browser WebSocket
+    /// (works cleanly with chrome://inspect/#remote-debugging, which returns 404 on /json/list)
+    #[arg(long, global = true)]
+    auto_connect: bool,
+
+    /// Attach to an existing Chrome DevTools endpoint (ws://.../devtools/browser/...,
+    /// http://127.0.0.1:9222, or path to DevToolsActivePort)
     #[arg(long, env = "UIC_CDP_URL", global = true)]
     cdp_url: Option<String>,
+
+    /// Timeout in milliseconds waiting for CDP connect / Chrome remote-debugging approval prompt
+    #[arg(long, default_value_t = 60000, global = true)]
+    connect_timeout_ms: u64,
 
     /// Run Chrome in headless mode (default: non-headless, with automatic Xvfb if no display)
     #[arg(long, global = true)]
@@ -45,7 +70,7 @@ struct Cli {
     user_data_dir: Option<PathBuf>,
 
     /// Navigate to this URL before executing the command
-    #[arg(long, global = true)]
+    #[arg(id = "navigate_url", long = "url", value_name = "URL", global = true)]
     url: Option<String>,
 
     /// Minimum calibrated confidence required before acting (0.0 - 1.0)
@@ -62,6 +87,35 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Manage persistent browser and VNC sessions (keeps one WebSocket / connection alive across CLI calls)
+    Session {
+        #[command(subcommand)]
+        action: SessionCommands,
+    },
+
+    /// Interactive or piped single-session command loop (reuses a running session or runs in-process)
+    Shell {
+        /// Read JSON-lines SessionRequest objects from stdin and write SessionResponse JSON lines to stdout
+        #[arg(long)]
+        jsonl: bool,
+
+        /// Run directly in-process instead of attaching to an existing background session daemon
+        #[arg(long)]
+        direct: bool,
+
+        /// Start a direct VNC shell instead of Chrome
+        #[arg(long)]
+        vnc: bool,
+
+        /// VNC endpoint URL (used with --vnc)
+        #[arg(long, env = "UIC_VNC_URL", default_value = vnc::DEFAULT_VNC_URL)]
+        vnc_url: String,
+
+        /// Optional host query parameter for WebSocket VNC proxies (used with --vnc)
+        #[arg(long, env = "UIC_VNC_HOST")]
+        host: Option<String>,
+    },
+
     /// Navigate to a URL
     Open { url: String },
 
@@ -93,6 +147,9 @@ enum Commands {
         delta_y: f64,
     },
 
+    /// Send a single key press to the active page (Enter, Escape, Tab, Backspace, Space, Up, Down, Left, Right)
+    Key { key: String },
+
     /// Assert a visual/DOM condition using a calibrated Decisions API noul check
     Assert { condition: String },
 
@@ -121,6 +178,28 @@ enum Commands {
         screenshot_out: Option<PathBuf>,
     },
 
+    /// Save a JPEG screenshot of the current page (optionally annotated with Set-of-Mark badges)
+    Screenshot {
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        annotate: bool,
+        #[arg(long, default_value_t = 80)]
+        quality: u8,
+    },
+
+    /// Evaluate a JavaScript expression in the active page and print the JSON value
+    Eval { expression: String },
+
+    /// List open browser tabs in the current session
+    Tabs,
+
+    /// Manage browser tabs over the current browser-level CDP session (zero extra Chrome prompts)
+    Tab {
+        #[command(subcommand)]
+        action: TabCommands,
+    },
+
     /// Control a remote desktop over VNC (RFB 3.8 over TCP or WebSocket)
     Vnc {
         /// VNC endpoint URL (e.g. vnc://127.0.0.1:5900 or ws://127.0.0.1:6080/websockify)
@@ -134,6 +213,104 @@ enum Commands {
         #[command(subcommand)]
         action: VncCommands,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommands {
+    /// Start a persistent background session daemon holding a single Chrome CDP or VNC connection
+    Start {
+        /// Session name (default: "default" for browser, "vnc" for --vnc)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Replace an existing running session with the same name
+        #[arg(long)]
+        replace: bool,
+
+        /// Run the session server in the foreground instead of spawning a background daemon
+        #[arg(long)]
+        foreground: bool,
+
+        /// Optional inactivity timeout in seconds before auto-stopping (0 = never)
+        #[arg(long, default_value_t = 0)]
+        idle_timeout: u64,
+
+        /// Start a persistent VNC session instead of a Chrome browser session
+        #[arg(long)]
+        vnc: bool,
+
+        /// VNC endpoint URL (used with --vnc)
+        #[arg(long, env = "UIC_VNC_URL", default_value = vnc::DEFAULT_VNC_URL)]
+        vnc_url: String,
+
+        /// Optional host query parameter for WebSocket VNC proxies (used with --vnc)
+        #[arg(long, env = "UIC_VNC_HOST")]
+        host: Option<String>,
+    },
+
+    /// Stop a running persistent session (only closes Chrome if uic launched it)
+    Stop {
+        /// Session name to stop (default: --session or "default")
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Stop all running sessions
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Show live status of a running session
+    Status {
+        /// Session name to query (default: --session or "default")
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// List all running persistent sessions
+    List,
+
+    /// Attach an interactive shell to an existing persistent session
+    Attach {
+        /// Session name to attach to (default: --session or "default")
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Use JSON-lines mode over stdin/stdout
+        #[arg(long)]
+        jsonl: bool,
+    },
+
+    /// Internal hidden entrypoint used by `uic session start` to run the daemon process
+    #[command(hide = true)]
+    Serve {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 0)]
+        idle_timeout: u64,
+        #[arg(long)]
+        startup_sock: Option<PathBuf>,
+        #[arg(long)]
+        vnc: bool,
+        #[arg(long, env = "UIC_VNC_URL", default_value = vnc::DEFAULT_VNC_URL)]
+        vnc_url: String,
+        #[arg(long, env = "UIC_VNC_HOST")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TabCommands {
+    /// Open a new tab and switch active control to it
+    New {
+        /// Optional URL to open in the new tab
+        url: Option<String>,
+    },
+
+    /// Switch active tab by 1-based index, target ID prefix, or URL/title substring
+    Select { selector: String },
+
+    /// Close a tab by selector (or the current active tab if omitted)
+    Close { selector: Option<String> },
 }
 
 #[derive(Debug, Subcommand)]
@@ -156,6 +333,8 @@ enum VncCommands {
         #[arg(long)]
         text_stdin: bool,
         #[arg(long)]
+        clear: bool,
+        #[arg(long)]
         submit: bool,
     },
 
@@ -173,244 +352,1015 @@ enum VncCommands {
     },
 }
 
+/// Interactive `uic shell` command parser (no binary name prefix).
+#[derive(Debug, Parser)]
+#[command(no_binary_name = true, disable_version_flag = true)]
+struct ShellLine {
+    #[command(subcommand)]
+    cmd: ShellCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum ShellCommands {
+    Status,
+    Open { url: String },
+    Click { target: String },
+    Type {
+        target: String,
+        text: String,
+        #[arg(long)]
+        no_clear: bool,
+        #[arg(long)]
+        submit: bool,
+    },
+    Select { target: String, option: String },
+    Scroll {
+        #[arg(default_value_t = 600.0)]
+        delta_y: f64,
+    },
+    Key { key: String },
+    Assert { condition: String },
+    WaitFor {
+        condition: String,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 250)]
+        poll_ms: u64,
+    },
+    Choose {
+        question: String,
+        #[arg(short = 'o', long = "option", required = true)]
+        options: Vec<String>,
+    },
+    Run { recipe: PathBuf },
+    Inspect {
+        #[arg(long)]
+        screenshot_out: Option<PathBuf>,
+    },
+    Screenshot {
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        annotate: bool,
+        #[arg(long, default_value_t = 80)]
+        quality: u8,
+    },
+    Eval { expression: String },
+    Tabs,
+    Tab {
+        #[command(subcommand)]
+        action: TabCommands,
+    },
+    Vnc {
+        #[command(subcommand)]
+        action: VncCommands,
+    },
+}
+
+struct CliSources {
+    explicit_browser_cli: bool,
+    explicit_vnc_cli: bool,
+    explicit_min_confidence: bool,
+}
+
+fn inspect_sources(matches: &clap::ArgMatches) -> CliSources {
+    let is_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+    let explicit_browser_cli = [
+        "cdp_url",
+        "auto_connect",
+        "headless",
+        "no_auto_xvfb",
+        "chrome_path",
+        "use_default_profile",
+        "profile_directory",
+        "user_data_dir",
+    ]
+    .iter()
+    .any(|id| is_cli(id));
+
+    let explicit_vnc_cli = matches
+        .subcommand_matches("vnc")
+        .map(|sub| {
+            sub.value_source("vnc_url") == Some(ValueSource::CommandLine)
+                || sub.value_source("host") == Some(ValueSource::CommandLine)
+        })
+        .unwrap_or(false);
+
+    let explicit_min_confidence = is_cli("min_confidence");
+
+    CliSources {
+        explicit_browser_cli,
+        explicit_vnc_cli,
+        explicit_min_confidence,
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
-    if let Err(err) = run_cli(cli).await {
+    let matches = Cli::command().get_matches();
+    let sources = inspect_sources(&matches);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Err(err) = run_cli(cli, sources).await {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
 }
 
-async fn run_cli(cli: Cli) -> uic::Result<()> {
-    // Handle VNC mode directly without launching Chrome
-    if let Commands::Vnc {
-        vnc_url,
-        host,
-        action,
-    } = cli.command
-    {
-        return run_vnc_cli(&vnc_url, host.as_deref(), action, cli.min_confidence, cli.json).await;
-    }
-
-    let browser_cfg = BrowserConfig {
-        cdp_url: cli.cdp_url,
+fn build_browser_config(cli: &Cli) -> BrowserConfig {
+    BrowserConfig {
+        cdp_url: cli.cdp_url.clone(),
+        auto_connect: cli.auto_connect,
+        connect_timeout: Duration::from_millis(cli.connect_timeout_ms),
         headless: cli.headless,
         auto_xvfb: !cli.no_auto_xvfb,
-        chrome_path: cli.chrome_path,
+        chrome_path: cli.chrome_path.clone(),
         use_default_profile: cli.use_default_profile,
-        profile_directory: cli.profile_directory,
-        user_data_dir: cli.user_data_dir,
+        profile_directory: cli.profile_directory.clone(),
+        user_data_dir: cli.user_data_dir.clone(),
         viewport: (1280, 900),
-    };
+    }
+}
 
-    let task_cfg = TaskConfig {
-        min_confidence: cli.min_confidence,
-        ..Default::default()
-    };
+fn resolve_client_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&p))
+            .unwrap_or(p)
+    }
+}
 
-    // Inspect does not require GEMINI_API_KEY
-    let decisions = match cli.command {
-        Commands::Inspect { .. } | Commands::Open { .. } | Commands::Scroll { .. } => {
-            DecisionsClient::from_env()
-                .unwrap_or_else(|_| DecisionsClient::new("").expect("http client"))
+fn parse_criteria(options: Vec<String>) -> BTreeMap<String, String> {
+    let mut criteria = BTreeMap::new();
+    for opt in options {
+        if let Some((k, v)) = opt.split_once('=') {
+            criteria.insert(k.trim().to_string(), v.trim().to_string());
+        } else {
+            criteria.insert(opt.trim().to_string(), opt.trim().to_string());
         }
-        _ => DecisionsClient::from_env()?,
-    };
+    }
+    criteria
+}
 
-    let session = UicSession::start(browser_cfg, decisions, task_cfg).await?;
-    let runner = session.runner();
+fn read_text_or_stdin(text: Option<String>, text_stdin: bool) -> uic::Result<String> {
+    if text_stdin {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+    } else {
+        text.ok_or_else(|| UicError::Config("provide <TEXT> or pass --text-stdin".into()))
+    }
+}
 
-    if let Some(url) = &cli.url {
-        runner.open(url).await?;
+fn vnc_command_to_request(action: VncCommands) -> uic::Result<SessionRequest> {
+    Ok(match action {
+        VncCommands::Screenshot { out } => SessionRequest::VncScreenshot {
+            out: resolve_client_path(out),
+        },
+        VncCommands::Click { target } => SessionRequest::VncClick { target },
+        VncCommands::ClickXy { x, y } => SessionRequest::VncClickXy { x, y },
+        VncCommands::Type {
+            text,
+            text_stdin,
+            clear,
+            submit,
+        } => SessionRequest::VncType {
+            text: read_text_or_stdin(text, text_stdin)?,
+            clear,
+            submit,
+        },
+        VncCommands::Key { key } => SessionRequest::VncKey { key },
+        VncCommands::Assert { condition } => SessionRequest::VncAssert { condition },
+        VncCommands::Choose { question, options } => SessionRequest::VncChoose {
+            question,
+            criteria: parse_criteria(options),
+        },
+    })
+}
+
+async fn run_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
+    match &cli.command {
+        Commands::Session { .. } => {
+            let browser_cfg = build_browser_config(&cli);
+            let min_confidence = cli.min_confidence;
+            let global_session = cli.session.clone();
+            let initial_url = cli.url.clone();
+            let as_json = cli.json;
+            let connect_timeout_ms = cli.connect_timeout_ms;
+            let Commands::Session { action } = cli.command else {
+                unreachable!()
+            };
+            return run_session_command(
+                action,
+                browser_cfg,
+                min_confidence,
+                connect_timeout_ms,
+                global_session,
+                initial_url,
+                as_json,
+            )
+            .await;
+        }
+        Commands::Shell { .. } => {
+            return run_shell_cli(cli, sources).await;
+        }
+        Commands::Vnc { .. } => {
+            return run_vnc_cli(cli, sources).await;
+        }
+        _ => {}
     }
 
-    match cli.command {
-        Commands::Open { url } => {
-            let out = runner.open(&url).await?;
-            print_result(&out, cli.json);
-        }
-        Commands::Click { target } => {
-            let out = runner.click(&target).await?;
-            print_result(&out, cli.json);
-        }
+    // Build SessionRequest from browser subcommand
+    let is_inspect = matches!(cli.command, Commands::Inspect { .. });
+    let is_tabs = matches!(cli.command, Commands::Tabs);
+    let url_before = cli.url.clone();
+    let min_conf_override = if sources.explicit_min_confidence {
+        Some(cli.min_confidence)
+    } else {
+        None
+    };
+
+    let req = match &cli.command {
+        Commands::Open { url } => SessionRequest::Open { url: url.clone() },
+        Commands::Click { target } => SessionRequest::Click {
+            target: target.clone(),
+        },
         Commands::Type {
             target,
             text,
             text_stdin,
             no_clear,
             submit,
-        } => {
-            let value = if text_stdin {
-                use std::io::Read;
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf.trim_end_matches(&['\r', '\n'][..]).to_string()
-            } else {
-                text.ok_or_else(|| {
-                    UicError::Config("provide <TEXT> or pass --text-stdin".into())
-                })?
-            };
-            let out = runner.type_text(&target, &value, !no_clear, submit).await?;
-            print_result(&out, cli.json);
-        }
-        Commands::Select { target, option } => {
-            let out = runner.select_option(&target, &option).await?;
-            print_result(&out, cli.json);
-        }
-        Commands::Scroll { delta_y } => {
-            let out = runner.scroll(delta_y).await?;
-            print_result(&out, cli.json);
-        }
-        Commands::Assert { condition } => {
-            let out = runner.assert_condition(&condition).await?;
-            print_result(&out, cli.json);
-            if !out.passed {
-                return Err(UicError::AssertionFailed {
-                    condition: out.condition,
-                    probability: out.probability,
-                });
-            }
-        }
+        } => SessionRequest::Type {
+            target: target.clone(),
+            text: read_text_or_stdin(text.clone(), *text_stdin)?,
+            clear: !*no_clear,
+            submit: *submit,
+        },
+        Commands::Select { target, option } => SessionRequest::Select {
+            target: target.clone(),
+            option: option.clone(),
+        },
+        Commands::Scroll { delta_y } => SessionRequest::Scroll { delta_y: *delta_y },
+        Commands::Key { key } => SessionRequest::Key { key: key.clone() },
+        Commands::Assert { condition } => SessionRequest::Assert {
+            condition: condition.clone(),
+        },
         Commands::WaitFor {
             condition,
             timeout_ms,
             poll_ms,
+        } => SessionRequest::WaitFor {
+            condition: condition.clone(),
+            timeout_ms: *timeout_ms,
+            poll_ms: *poll_ms,
+        },
+        Commands::Choose { question, options } => SessionRequest::Choose {
+            question: question.clone(),
+            criteria: parse_criteria(options.clone()),
+        },
+        Commands::Run { recipe } => SessionRequest::RunRecipe {
+            recipe: Recipe::from_file(recipe)?,
+        },
+        Commands::Inspect { screenshot_out } => SessionRequest::Inspect {
+            screenshot_out: screenshot_out.clone().map(resolve_client_path),
+        },
+        Commands::Screenshot {
+            out,
+            annotate,
+            quality,
+        } => SessionRequest::Screenshot {
+            out: resolve_client_path(out.clone()),
+            annotate: *annotate,
+            quality: *quality,
+        },
+        Commands::Eval { expression } => SessionRequest::Eval {
+            expression: expression.clone(),
+        },
+        Commands::Tabs => SessionRequest::Tabs,
+        Commands::Tab { action } => match action {
+            TabCommands::New { url } => SessionRequest::TabNew { url: url.clone() },
+            TabCommands::Select { selector } => SessionRequest::TabSelect {
+                selector: selector.clone(),
+            },
+            TabCommands::Close { selector } => SessionRequest::TabClose {
+                selector: selector.clone(),
+            },
+        },
+        Commands::Session { .. } | Commands::Shell { .. } | Commands::Vnc { .. } => unreachable!(),
+    };
+
+    let mut env = SessionEnvelope::from_env(req);
+    env.url_before = url_before;
+    env.min_confidence = min_conf_override;
+
+    // Decide whether to route to a persistent session daemon or execute one-shot
+    let target_session: Option<String> = if cli.no_session {
+        None
+    } else if let Some(explicit) = &cli.session {
+        Some(explicit.clone())
+    } else if !sources.explicit_browser_cli
+        && session::ping_session(DEFAULT_BROWSER_SESSION).await
+    {
+        Some(DEFAULT_BROWSER_SESSION.to_string())
+    } else {
+        None
+    };
+
+    let resp = if let Some(session_name) = target_session {
+        session::send_request(&session_name, env).await?
+    } else {
+        let browser_cfg = build_browser_config(&cli);
+        let task_cfg = TaskConfig {
+            min_confidence: cli.min_confidence,
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let printer = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                eprintln!("{msg}");
+            }
+        });
+        let browser = BrowserHandle::connect_or_launch_with_status(browser_cfg, Some(tx)).await;
+        printer.abort();
+        let browser = browser?;
+
+        let mut backend = SessionBackend::Browser {
+            browser: Box::new(browser),
+            default_task_config: task_cfg,
+        };
+        let meta = backend.metadata("oneshot", PathBuf::new(), PathBuf::new(), 0);
+        backend.execute(env, &meta).await
+    };
+
+    render_response(resp, is_inspect, is_tabs, cli.json)
+}
+
+async fn run_vnc_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
+    let min_conf_override = if sources.explicit_min_confidence {
+        Some(cli.min_confidence)
+    } else {
+        None
+    };
+    let as_json = cli.json;
+    let no_session = cli.no_session;
+    let explicit_session = cli.session.clone();
+    let default_min_conf = cli.min_confidence;
+
+    let Commands::Vnc {
+        vnc_url,
+        host,
+        action,
+    } = cli.command
+    else {
+        unreachable!()
+    };
+
+    let req = vnc_command_to_request(action)?;
+    let mut env = SessionEnvelope::from_env(req);
+    env.min_confidence = min_conf_override;
+
+    let target_session: Option<String> = if no_session {
+        None
+    } else if let Some(explicit) = explicit_session {
+        Some(explicit)
+    } else if !sources.explicit_vnc_cli && session::ping_session(DEFAULT_VNC_SESSION).await {
+        Some(DEFAULT_VNC_SESSION.to_string())
+    } else {
+        None
+    };
+
+    let resp = if let Some(session_name) = target_session {
+        session::send_request(&session_name, env).await?
+    } else {
+        let client = VncClient::connect(&vnc_url, host.as_deref()).await?;
+        let mut backend = SessionBackend::Vnc {
+            client,
+            vnc_url,
+            host,
+            default_min_confidence: default_min_conf,
+        };
+        let meta = backend.metadata("oneshot-vnc", PathBuf::new(), PathBuf::new(), 0);
+        backend.execute(env, &meta).await
+    };
+
+    render_response(resp, false, false, as_json)
+}
+
+async fn run_session_command(
+    action: SessionCommands,
+    browser_cfg: BrowserConfig,
+    min_confidence: f64,
+    connect_timeout_ms: u64,
+    global_session: Option<String>,
+    initial_url: Option<String>,
+    as_json: bool,
+) -> uic::Result<()> {
+    match action {
+        SessionCommands::Start {
+            name,
+            replace,
+            foreground,
+            idle_timeout,
+            vnc,
+            vnc_url,
+            host,
         } => {
-            let out = runner
-                .wait_for(
-                    &condition,
-                    Duration::from_millis(timeout_ms),
-                    Duration::from_millis(poll_ms),
-                )
-                .await?;
-            print_result(&out, cli.json);
-        }
-        Commands::Choose { question, options } => {
-            let mut criteria = BTreeMap::new();
-            for opt in options {
-                if let Some((k, v)) = opt.split_once('=') {
-                    criteria.insert(k.trim().to_string(), v.trim().to_string());
+            let session_name = name
+                .or(global_session)
+                .unwrap_or_else(|| {
+                    if vnc {
+                        DEFAULT_VNC_SESSION.to_string()
+                    } else {
+                        DEFAULT_BROWSER_SESSION.to_string()
+                    }
+                });
+
+            if foreground {
+                let target = if vnc {
+                    ServeTarget::Vnc {
+                        vnc_url,
+                        host,
+                        min_confidence,
+                    }
                 } else {
-                    criteria.insert(opt.trim().to_string(), opt.trim().to_string());
+                    ServeTarget::Browser {
+                        browser_cfg,
+                        task_cfg: TaskConfig {
+                            min_confidence,
+                            ..Default::default()
+                        },
+                        initial_url,
+                    }
+                };
+                return session::serve_session(
+                    &session_name,
+                    target,
+                    idle_timeout,
+                    None,
+                    true,
+                    as_json,
+                )
+                .await;
+            }
+
+            // Build argv for internal `uic session serve` daemon process (no secrets in argv!)
+            let mut args: Vec<String> = vec![
+                "--min-confidence".into(),
+                min_confidence.to_string(),
+                "--connect-timeout-ms".into(),
+                connect_timeout_ms.to_string(),
+            ];
+
+            if !vnc {
+                if browser_cfg.auto_connect {
+                    args.push("--auto-connect".into());
+                }
+                if let Some(cdp) = &browser_cfg.cdp_url {
+                    args.push("--cdp-url".into());
+                    args.push(cdp.clone());
+                }
+                if browser_cfg.headless {
+                    args.push("--headless".into());
+                }
+                if !browser_cfg.auto_xvfb {
+                    args.push("--no-auto-xvfb".into());
+                }
+                if let Some(cp) = &browser_cfg.chrome_path {
+                    args.push("--chrome-path".into());
+                    args.push(cp.display().to_string());
+                }
+                if browser_cfg.use_default_profile {
+                    args.push("--use-default-profile".into());
+                }
+                if let Some(pd) = &browser_cfg.profile_directory {
+                    args.push("--profile-directory".into());
+                    args.push(pd.clone());
+                }
+                if let Some(udd) = &browser_cfg.user_data_dir {
+                    args.push("--user-data-dir".into());
+                    args.push(udd.display().to_string());
+                }
+                if let Some(u) = &initial_url {
+                    args.push("--url".into());
+                    args.push(u.clone());
                 }
             }
-            let out = runner.choose(&question, criteria).await?;
-            print_result(&out, cli.json);
-        }
-        Commands::Run { recipe } => {
-            let rec = Recipe::from_file(&recipe)?;
-            let report = rec.run(&runner).await?;
-            print_result(&report, cli.json);
-        }
-        Commands::Inspect { screenshot_out } => {
-            let snap = dom::extract_snapshot(&session.browser.cdp).await?;
-            if let Some(out_path) = screenshot_out {
-                let raw = session.browser.cdp.capture_screenshot_jpeg(80).await?;
-                let ann = vision::annotate_screenshot_jpeg(
-                    &raw,
-                    &snap.elements,
-                    snap.viewport_width,
-                    snap.viewport_height,
-                    80,
-                )?;
-                std::fs::write(&out_path, ann)?;
+
+            args.push("session".into());
+            args.push("serve".into());
+            args.push("--name".into());
+            args.push(session_name.clone());
+            args.push("--idle-timeout".into());
+            args.push(idle_timeout.to_string());
+            if vnc {
+                args.push("--vnc".into());
+                args.push("--vnc-url".into());
+                args.push(vnc_url);
+                if let Some(h) = host {
+                    args.push("--host".into());
+                    args.push(h);
+                }
             }
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&snap).unwrap());
+
+            let status = session::spawn_background_session(
+                &session_name,
+                args,
+                replace,
+                Duration::from_millis(connect_timeout_ms),
+            )
+            .await?;
+            print_result(&status, as_json);
+            Ok(())
+        }
+        SessionCommands::Serve {
+            name,
+            idle_timeout,
+            startup_sock,
+            vnc,
+            vnc_url,
+            host,
+        } => {
+            let target = if vnc {
+                ServeTarget::Vnc {
+                    vnc_url,
+                    host,
+                    min_confidence,
+                }
             } else {
-                println!("URL: {} ({} actionable elements)", snap.url, snap.elements.len());
-                for el in &snap.elements {
-                    println!("  {}", el.describe());
+                ServeTarget::Browser {
+                    browser_cfg,
+                    task_cfg: TaskConfig {
+                        min_confidence,
+                        ..Default::default()
+                    },
+                    initial_url,
+                }
+            };
+            session::serve_session(
+                &name,
+                target,
+                idle_timeout,
+                startup_sock.as_deref(),
+                false,
+                as_json,
+            )
+            .await
+        }
+        SessionCommands::Stop { name, all } => {
+            if all {
+                let stopped = session::stop_all_sessions().await?;
+                print_result(&serde_json::json!({ "stopped": stopped }), as_json);
+                return Ok(());
+            }
+            let session_name = name
+                .or(global_session)
+                .unwrap_or_else(|| DEFAULT_BROWSER_SESSION.to_string());
+            let stopped = session::stop_session(&session_name).await?;
+            print_result(
+                &serde_json::json!({ "name": session_name, "stopped": stopped }),
+                as_json,
+            );
+            Ok(())
+        }
+        SessionCommands::Status { name } => {
+            let session_name = name
+                .or(global_session)
+                .unwrap_or_else(|| DEFAULT_BROWSER_SESSION.to_string());
+            let status = session::session_status(&session_name).await?;
+            if as_json {
+                print_result(&status, true);
+            } else {
+                print_session_status_human(&status);
+            }
+            Ok(())
+        }
+        SessionCommands::List => {
+            let sessions = session::list_sessions().await?;
+            if as_json {
+                print_result(&sessions, true);
+            } else if sessions.is_empty() {
+                println!("No active uic sessions. Start one with `uic session start` (or `uic session start --auto-connect`).");
+            } else {
+                for s in &sessions {
+                    print_session_status_human(s);
+                }
+            }
+            Ok(())
+        }
+        SessionCommands::Attach { name, jsonl } => {
+            let session_name = name
+                .or(global_session)
+                .unwrap_or_else(|| DEFAULT_BROWSER_SESSION.to_string());
+            if !session::ping_session(&session_name).await {
+                return Err(UicError::Browser(format!(
+                    "session '{session_name}' is not running; start it with `uic session start --name {session_name}`"
+                )));
+            }
+            run_shell_loop(
+                ShellTarget::Remote(session_name),
+                jsonl,
+                None,
+                as_json,
+            )
+            .await
+        }
+    }
+}
+
+enum ShellTarget {
+    Remote(String),
+    Local {
+        backend: Box<SessionBackend>,
+        meta: SessionMetadata,
+    },
+}
+
+async fn run_shell_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
+    let as_json = cli.json;
+    let min_conf_override = if sources.explicit_min_confidence {
+        Some(cli.min_confidence)
+    } else {
+        None
+    };
+
+    let (jsonl, direct, use_vnc, vnc_url, host) = match &cli.command {
+        Commands::Shell {
+            jsonl,
+            direct,
+            vnc,
+            vnc_url,
+            host,
+        } => (*jsonl, *direct, *vnc, vnc_url.clone(), host.clone()),
+        _ => unreachable!(),
+    };
+
+    let target = if !direct && !cli.no_session {
+        if let Some(explicit) = &cli.session {
+            if !session::ping_session(explicit).await {
+                return Err(UicError::Browser(format!(
+                    "session '{explicit}' is not running; start it with `uic session start --name {explicit}`"
+                )));
+            }
+            Some(ShellTarget::Remote(explicit.clone()))
+        } else if use_vnc && session::ping_session(DEFAULT_VNC_SESSION).await {
+            Some(ShellTarget::Remote(DEFAULT_VNC_SESSION.to_string()))
+        } else if !use_vnc
+            && !sources.explicit_browser_cli
+            && session::ping_session(DEFAULT_BROWSER_SESSION).await
+        {
+            Some(ShellTarget::Remote(DEFAULT_BROWSER_SESSION.to_string()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let target = match target {
+        Some(t) => t,
+        None => {
+            if use_vnc {
+                let client = VncClient::connect(&vnc_url, host.as_deref()).await?;
+                let backend = SessionBackend::Vnc {
+                    client,
+                    vnc_url,
+                    host,
+                    default_min_confidence: cli.min_confidence,
+                };
+                let meta = backend.metadata("shell-vnc", PathBuf::new(), PathBuf::new(), 0);
+                ShellTarget::Local {
+                    backend: Box::new(backend),
+                    meta,
+                }
+            } else {
+                let browser_cfg = build_browser_config(&cli);
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let printer = tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        eprintln!("{msg}");
+                    }
+                });
+                let browser =
+                    BrowserHandle::connect_or_launch_with_status(browser_cfg, Some(tx)).await;
+                printer.abort();
+                let browser = browser?;
+                if let Some(u) = &cli.url {
+                    browser.cdp.navigate(u).await?;
+                }
+                let backend = SessionBackend::Browser {
+                    browser: Box::new(browser),
+                    default_task_config: TaskConfig {
+                        min_confidence: cli.min_confidence,
+                        ..Default::default()
+                    },
+                };
+                let meta = backend.metadata("shell", PathBuf::new(), PathBuf::new(), 0);
+                ShellTarget::Local {
+                    backend: Box::new(backend),
+                    meta,
                 }
             }
         }
-        Commands::Vnc { .. } => unreachable!(),
+    };
+
+    run_shell_loop(target, jsonl, min_conf_override, as_json).await
+}
+
+async fn run_shell_loop(
+    mut target: ShellTarget,
+    jsonl: bool,
+    min_conf_override: Option<f64>,
+    as_json: bool,
+) -> uic::Result<()> {
+    let interactive = !jsonl && std::io::stdin().is_terminal();
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut line = String::new();
+    let mut had_error = false;
+
+    if interactive {
+        eprintln!("uic interactive session (type `help` for commands, `exit` to quit)");
     }
 
+    loop {
+        if interactive {
+            eprint!("uic> ");
+            let _ = std::io::stderr().flush();
+        }
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if jsonl {
+            let env: SessionEnvelope = match serde_json::from_str::<SessionEnvelope>(trimmed) {
+                Ok(mut e) => {
+                    if e.decisions_api_key.is_none() {
+                        e.decisions_api_key = std::env::var("GEMINI_API_KEY")
+                            .ok()
+                            .filter(|s| !s.is_empty());
+                    }
+                    if e.decisions_endpoint.is_none() {
+                        e.decisions_endpoint = std::env::var("UIC_DECISIONS_URL")
+                            .ok()
+                            .filter(|s| !s.is_empty());
+                    }
+                    if e.min_confidence.is_none() {
+                        e.min_confidence = min_conf_override;
+                    }
+                    e
+                }
+                Err(_) => match serde_json::from_str::<SessionRequest>(trimmed) {
+                    Ok(req) => {
+                        let mut e = SessionEnvelope::from_env(req);
+                        e.min_confidence = min_conf_override;
+                        e
+                    }
+                    Err(err) => {
+                        let resp = SessionResponse::err(UicError::Config(format!(
+                            "invalid JSONL request: {err}"
+                        )));
+                        println!("{}", serde_json::to_string(&resp).unwrap());
+                        let _ = std::io::stdout().flush();
+                        continue;
+                    }
+                },
+            };
+
+            let is_stop = matches!(env.request, SessionRequest::Stop);
+            let resp = execute_shell_envelope(&mut target, env).await;
+            println!("{}", serde_json::to_string(&resp).unwrap());
+            let _ = std::io::stdout().flush();
+            if is_stop {
+                break;
+            }
+            continue;
+        }
+
+        let words = match session::parse_shell_words(trimmed) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("error: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+        if words.is_empty() {
+            continue;
+        }
+        match words[0].as_str() {
+            "exit" | "quit" | "q" => break,
+            "help" | "?" => {
+                eprintln!(
+                    "Commands: open <url>, click <target>, type <target> <text> [--no-clear] [--submit], \
+                     select <target> <option>, scroll [delta_y], key <key>, assert <cond>, \
+                     wait-for <cond>, choose <q> -o k=v, inspect [--screenshot-out path], \
+                     screenshot -o <path> [--annotate], eval <js>, run <recipe>, \
+                     tabs, tab new|select|close, vnc <action>, status, exit"
+                );
+                continue;
+            }
+            _ => {}
+        }
+
+        let parsed = match ShellLine::try_parse_from(&words) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                had_error = true;
+                continue;
+            }
+        };
+
+        let is_inspect = matches!(parsed.cmd, ShellCommands::Inspect { .. });
+        let is_tabs = matches!(parsed.cmd, ShellCommands::Tabs);
+        let req_res: uic::Result<SessionRequest> = match parsed.cmd {
+            ShellCommands::Status => Ok(SessionRequest::Status),
+            ShellCommands::Open { url } => Ok(SessionRequest::Open { url }),
+            ShellCommands::Click { target } => Ok(SessionRequest::Click { target }),
+            ShellCommands::Type {
+                target,
+                text,
+                no_clear,
+                submit,
+            } => Ok(SessionRequest::Type {
+                target,
+                text,
+                clear: !no_clear,
+                submit,
+            }),
+            ShellCommands::Select { target, option } => {
+                Ok(SessionRequest::Select { target, option })
+            }
+            ShellCommands::Scroll { delta_y } => Ok(SessionRequest::Scroll { delta_y }),
+            ShellCommands::Key { key } => Ok(SessionRequest::Key { key }),
+            ShellCommands::Assert { condition } => Ok(SessionRequest::Assert { condition }),
+            ShellCommands::WaitFor {
+                condition,
+                timeout_ms,
+                poll_ms,
+            } => Ok(SessionRequest::WaitFor {
+                condition,
+                timeout_ms,
+                poll_ms,
+            }),
+            ShellCommands::Choose { question, options } => Ok(SessionRequest::Choose {
+                question,
+                criteria: parse_criteria(options),
+            }),
+            ShellCommands::Run { recipe } => {
+                Recipe::from_file(&recipe).map(|r| SessionRequest::RunRecipe { recipe: r })
+            }
+            ShellCommands::Inspect { screenshot_out } => Ok(SessionRequest::Inspect {
+                screenshot_out: screenshot_out.map(resolve_client_path),
+            }),
+            ShellCommands::Screenshot {
+                out,
+                annotate,
+                quality,
+            } => Ok(SessionRequest::Screenshot {
+                out: resolve_client_path(out),
+                annotate,
+                quality,
+            }),
+            ShellCommands::Eval { expression } => Ok(SessionRequest::Eval { expression }),
+            ShellCommands::Tabs => Ok(SessionRequest::Tabs),
+            ShellCommands::Tab { action } => Ok(match action {
+                TabCommands::New { url } => SessionRequest::TabNew { url },
+                TabCommands::Select { selector } => SessionRequest::TabSelect { selector },
+                TabCommands::Close { selector } => SessionRequest::TabClose { selector },
+            }),
+            ShellCommands::Vnc { action } => vnc_command_to_request(action),
+        };
+
+        let req = match req_res {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+
+        let mut env = SessionEnvelope::from_env(req);
+        env.min_confidence = min_conf_override;
+        let resp = execute_shell_envelope(&mut target, env).await;
+        if let Err(e) = render_response(resp, is_inspect, is_tabs, as_json) {
+            eprintln!("error: {e}");
+            had_error = true;
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    if !interactive && !jsonl && had_error {
+        return Err(UicError::Config(
+            "one or more shell commands failed".into(),
+        ));
+    }
     Ok(())
 }
 
-async fn run_vnc_cli(
-    vnc_url: &str,
-    host: Option<&str>,
-    action: VncCommands,
-    min_confidence: f64,
+async fn execute_shell_envelope(
+    target: &mut ShellTarget,
+    env: SessionEnvelope,
+) -> SessionResponse {
+    match target {
+        ShellTarget::Remote(name) => match session::send_request(name, env).await {
+            Ok(resp) => resp,
+            Err(e) => SessionResponse::err(e),
+        },
+        ShellTarget::Local { backend, meta } => backend.execute(env, meta).await,
+    }
+}
+
+fn render_response(
+    resp: SessionResponse,
+    is_inspect: bool,
+    is_tabs: bool,
     as_json: bool,
 ) -> uic::Result<()> {
-    let mut client = VncClient::connect(vnc_url, host).await?;
-    match action {
-        VncCommands::Screenshot { out } => {
-            let frame = client.capture_frame().await?;
-            let jpeg = vision::encode_rgb_jpeg(&frame, 85)?;
-            std::fs::write(&out, jpeg)?;
-            let summary = serde_json::json!({
-                "url": vnc_url,
-                "host": host,
-                "name": client.name,
-                "width": client.width,
-                "height": client.height,
-                "saved_to": out.display().to_string(),
-            });
-            print_result(&summary, as_json);
-        }
-        VncCommands::Click { target } => {
-            let decisions = DecisionsClient::from_env()?;
-            let out = client
-                .click_target(&decisions, &target, min_confidence)
-                .await?;
-            print_result(&out, as_json);
-        }
-        VncCommands::ClickXy { x, y } => {
-            client.click_xy(x, y).await?;
-            print_result(&serde_json::json!({ "action": "click_xy", "x": x, "y": y }), as_json);
-        }
-        VncCommands::Type {
-            text,
-            text_stdin,
-            submit,
-        } => {
-            let value = if text_stdin {
-                use std::io::Read;
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf.trim_end_matches(&['\r', '\n'][..]).to_string()
-            } else {
-                text.ok_or_else(|| UicError::Config("provide <TEXT> or pass --text-stdin".into()))?
-            };
-            client.type_text(&value, submit).await?;
-            print_result(&serde_json::json!({ "action": "type", "submit": submit }), as_json);
-        }
-        VncCommands::Key { key } => {
-            client.press_key_name(&key).await?;
-            print_result(&serde_json::json!({ "action": "key", "key": key }), as_json);
-        }
-        VncCommands::Assert { condition } => {
-            let decisions = DecisionsClient::from_env()?;
-            let out = client.assert_condition(&decisions, &condition).await?;
-            print_result(&out, as_json);
-            if !out.passed {
-                return Err(UicError::AssertionFailed {
-                    condition: out.condition,
-                    probability: out.probability,
-                });
-            }
-        }
-        VncCommands::Choose { question, options } => {
-            let decisions = DecisionsClient::from_env()?;
-            let mut criteria = BTreeMap::new();
-            for opt in options {
-                if let Some((k, v)) = opt.split_once('=') {
-                    criteria.insert(k.trim().to_string(), v.trim().to_string());
-                } else {
-                    criteria.insert(opt.trim().to_string(), opt.trim().to_string());
+    if let Some(data) = &resp.data {
+        if is_inspect && !as_json {
+            if let Ok(snap) = serde_json::from_value::<PageSnapshot>(data.clone()) {
+                println!(
+                    "URL: {} ({} actionable elements)",
+                    snap.url,
+                    snap.elements.len()
+                );
+                for el in &snap.elements {
+                    println!("  {}", el.describe());
                 }
+            } else {
+                print_result(data, as_json);
             }
-            let out = client.choose(&decisions, &question, criteria).await?;
-            print_result(&out, as_json);
+        } else if is_tabs && !as_json {
+            if let Ok(tabs) = serde_json::from_value::<Vec<PageTarget>>(data.clone()) {
+                for t in &tabs {
+                    let marker = if t.active { "*" } else { " " };
+                    println!(
+                        "{marker} [{}] {} — {} ({})",
+                        t.index, t.target_id, t.title, t.url
+                    );
+                }
+            } else {
+                print_result(data, as_json);
+            }
+        } else {
+            print_result(data, as_json);
         }
     }
+
+    if !resp.ok {
+        return Err(resp
+            .error
+            .map(|e| e.into_uic_error())
+            .unwrap_or_else(|| UicError::Browser("session command failed".into())));
+    }
     Ok(())
+}
+
+fn print_session_status_human(s: &SessionStatus) {
+    let kind = match s.metadata.kind {
+        session::SessionKind::Browser => "browser",
+        session::SessionKind::Vnc => "vnc",
+    };
+    let owner = if s.metadata.owns_browser {
+        "managed"
+    } else {
+        "attached"
+    };
+    println!(
+        "session={} kind={} ({}) pid={} uptime={}s endpoint={}",
+        s.metadata.name, kind, owner, s.metadata.pid, s.uptime_secs, s.metadata.endpoint
+    );
+    if let Some(url) = &s.current_url {
+        let title = s.current_title.as_deref().unwrap_or("");
+        let tabs = s
+            .tab_count
+            .map(|n| format!(" tabs={n}"))
+            .unwrap_or_default();
+        println!("  page=\"{title}\" url={url}{tabs}");
+    }
+    if let Some(vn) = &s.vnc_name {
+        println!(
+            "  vnc=\"{}\" {}x{}",
+            vn,
+            s.vnc_width.unwrap_or(0),
+            s.vnc_height.unwrap_or(0)
+        );
+    }
+    println!(
+        "  socket={} log={}",
+        s.metadata.socket_path.display(),
+        s.metadata.log_path.display()
+    );
 }
 
 fn print_result<T: serde::Serialize>(val: &T, as_json: bool) {
