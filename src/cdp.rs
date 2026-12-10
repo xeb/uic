@@ -260,20 +260,26 @@ impl CdpClient {
             return self.send_session(None, method, params).await;
         }
 
-        let sid = self.ensure_active_session().await?;
-        match self.send_session(Some(&sid), method, params.clone()).await {
-            Ok(v) => Ok(v),
-            Err(UicError::Cdp(msg)) if is_session_gone(&msg) => {
+        const RETRY_DELAYS_MS: [u64; 3] = [100, 250, 500];
+        let mut attempt = 0;
+        loop {
+            let sid = self.ensure_active_session().await?;
+            match self.send_session(Some(&sid), method, params.clone()).await {
+                Ok(v) => return Ok(v),
+                Err(UicError::Cdp(msg))
+                    if is_session_gone(&msg) && attempt < RETRY_DELAYS_MS.len() =>
                 {
-                    let mut guard = self.active_session.write().await;
-                    if guard.as_ref().map(|a| a.session_id.as_str()) == Some(sid.as_str()) {
-                        *guard = None;
+                    {
+                        let mut guard = self.active_session.write().await;
+                        if guard.as_ref().map(|a| a.session_id.as_str()) == Some(sid.as_str()) {
+                            *guard = None;
+                        }
                     }
+                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt])).await;
+                    attempt += 1;
                 }
-                let new_sid = self.ensure_active_session().await?;
-                self.send_session(Some(&new_sid), method, params).await
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -552,6 +558,11 @@ impl CdpClient {
         }
 
         let tabs = self.list_tabs().await?;
+        if tabs.len() <= 1 {
+            return Err(UicError::Browser(
+                "cannot close the last remaining tab".into(),
+            ));
+        }
         let target_id = match selector {
             Some(sel) => match_tab(&tabs, sel)
                 .ok_or_else(|| UicError::TargetNotFound(format!("no open tab matches '{sel}'")))?
@@ -812,8 +823,13 @@ impl CdpClient {
             "Right" => "ArrowRight",
             other => other,
         };
+        let event_type = if text.is_some() {
+            "keyDown"
+        } else {
+            "rawKeyDown"
+        };
         let mut down = json!({
-            "type": "rawKeyDown",
+            "type": event_type,
             "key": normalized_key,
             "code": code,
             "windowsVirtualKeyCode": vk,
@@ -821,6 +837,7 @@ impl CdpClient {
         });
         if let Some(t) = text {
             down["text"] = json!(t);
+            down["unmodifiedText"] = json!(t);
         }
         self.send("Input.dispatchKeyEvent", down).await?;
         self.send(
@@ -922,4 +939,22 @@ fn is_session_gone(msg: &str) -> bool {
         || msg.contains("Session with given id not found")
         || msg.contains("Target closed")
         || msg.contains("Inspected target navigated or closed")
+        || msg.contains("Not attached to an active page")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_session_gone;
+
+    #[test]
+    fn detects_transient_session_detach_errors() {
+        assert!(is_session_gone(
+            r#"{"code":-32000,"message":"Not attached to an active page"}"#
+        ));
+        assert!(is_session_gone(
+            r#"{"code":-32001,"message":"Session with given id not found"}"#
+        ));
+        assert!(is_session_gone("Inspected target navigated or closed"));
+        assert!(!is_session_gone("Cannot read properties of null"));
+    }
 }

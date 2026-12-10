@@ -7,6 +7,7 @@ pub fn html_for_path(path: &str) -> Option<&'static str> {
         "/spa_shadow" => Some(SPA_SHADOW_HTML),
         "/scroll" => Some(SCROLL_HTML),
         "/table" => Some(TABLE_HTML),
+        "/dedup" => Some(DEDUP_HTML),
         _ => None,
     }
 }
@@ -193,5 +194,23 @@ const TABLE_HTML: &str = r#"<!doctype html>
     </tbody>
   </table>
   <p id="log" style="margin-top:20px;font-weight:bold;"></p>
+</body>
+</html>"#;
+
+const DEDUP_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Dedup Controls</title>
+<style>
+  body { font-family: sans-serif; padding: 40px; }
+  .wrap { display: inline-block; width: 100px; height: 40px; }
+  .wrap button { display: block; width: 100%; height: 100%; margin: 0; border: 0; }
+</style>
+</head>
+<body>
+  <div class="wrap" role="button" tabindex="0">
+    <button id="settings_btn" onclick="document.getElementById('out').textContent='OPENED'">Settings</button>
+  </div>
+  <button id="other_btn">Privacy</button>
+  <p id="out"></p>
 </body>
 </html>"#;

@@ -193,3 +193,85 @@ async fn test_missing_element_fails_cleanly() {
         "unexpected error variant: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn test_type_submit_triggers_html_form_submission() {
+    let fixtures = TestFixtureServer::start().await;
+    let mock = MockDecisionsServer::start().await;
+    let browser_cfg = BrowserConfig {
+        headless: true,
+        ..Default::default()
+    };
+    let decisions = DecisionsClient::with_endpoint("test-key", &mock.endpoint).unwrap();
+    let session = UicSession::start(browser_cfg, decisions, TaskConfig::default())
+        .await
+        .unwrap();
+    let runner = session.runner();
+
+    runner.open(&format!("{}/basic", fixtures.base_url)).await.unwrap();
+    runner
+        .type_text("Work Email input", "ada@example.com", true, true)
+        .await
+        .unwrap();
+
+    let status = session
+        .browser
+        .cdp
+        .evaluate("document.getElementById('status').textContent")
+        .await
+        .unwrap();
+    assert_eq!(
+        status.as_str().unwrap(),
+        "Saved: ada@example.com (viewer, remember=false)"
+    );
+}
+
+#[tokio::test]
+async fn test_deduplicates_overlapping_identical_rect_controls() {
+    let fixtures = TestFixtureServer::start().await;
+    let mock = MockDecisionsServer::start().await;
+    let browser_cfg = BrowserConfig {
+        headless: true,
+        ..Default::default()
+    };
+    let decisions = DecisionsClient::with_endpoint("test-key", &mock.endpoint).unwrap();
+    let session = UicSession::start(browser_cfg, decisions, TaskConfig::default())
+        .await
+        .unwrap();
+    let runner = session.runner();
+
+    runner.open(&format!("{}/dedup", fixtures.base_url)).await.unwrap();
+    let snap = uic::dom::extract_snapshot(&session.browser.cdp).await.unwrap();
+    let settings: Vec<_> = snap
+        .elements
+        .iter()
+        .filter(|e| e.label == "Settings")
+        .collect();
+    assert_eq!(
+        settings.len(),
+        1,
+        "expected nested div[role=button] + button to dedup to 1 Settings control, got: {settings:?}"
+    );
+    assert_eq!(settings[0].tag, "button");
+}
+
+#[tokio::test]
+async fn test_close_last_tab_is_rejected() {
+    let mock = MockDecisionsServer::start().await;
+    let browser_cfg = BrowserConfig {
+        headless: true,
+        ..Default::default()
+    };
+    let decisions = DecisionsClient::with_endpoint("test-key", &mock.endpoint).unwrap();
+    let session = UicSession::start(browser_cfg, decisions, TaskConfig::default())
+        .await
+        .unwrap();
+
+    let tabs = session.browser.cdp.list_tabs().await.unwrap();
+    assert_eq!(tabs.len(), 1);
+    let err = session.browser.cdp.close_tab(None).await.unwrap_err();
+    assert!(
+        matches!(err, UicError::Browser(_)),
+        "expected UicError::Browser when closing last tab, got: {err:?}"
+    );
+}

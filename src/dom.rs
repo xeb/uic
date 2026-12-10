@@ -244,8 +244,48 @@ const EXTRACT_ACTIONABLE_JS: &str = r#"(() => {
     selected.push({ el, rect, shadow: item.shadow });
   }
 
+  // Deduplicate overlapping controls with identical bounds (<= 3px) and matching
+  // label or direct ancestor/descendant nesting (e.g., <div role="button"><button>Settings</button></div>).
+  // Prefer native interactive tags so duplicate boxes do not split decision confidence.
+  const isSameRect = (a, b) =>
+    Math.abs(a.left - b.left) <= 3 &&
+    Math.abs(a.top - b.top) <= 3 &&
+    Math.abs(a.width - b.width) <= 3 &&
+    Math.abs(a.height - b.height) <= 3;
+
+  const deduped = [];
+  for (const item of selected) {
+    const itemLabel = getLabel(item.el).toLowerCase();
+    const itemNative = INTERACTIVE_TAGS.has(item.el.tagName.toLowerCase());
+    const dupIdx = deduped.findIndex(existing => {
+      if (!isSameRect(existing.rect, item.rect)) return false;
+      const nested = existing.el.contains(item.el) || item.el.contains(existing.el);
+      if (nested) return true;
+      const existingLabel = getLabel(existing.el).toLowerCase();
+      return itemLabel !== '' && itemLabel === existingLabel;
+    });
+    if (dupIdx === -1) {
+      deduped.push(item);
+    } else {
+      const existing = deduped[dupIdx];
+      const existingNative = INTERACTIVE_TAGS.has(existing.el.tagName.toLowerCase());
+      const existingHasRole = INTERACTIVE_ROLES.has((existing.el.getAttribute('role') || '').toLowerCase());
+      const itemHasRole = INTERACTIVE_ROLES.has((item.el.getAttribute('role') || '').toLowerCase());
+      const existingLabel = getLabel(existing.el);
+      const curLabel = getLabel(item.el);
+      const replace =
+        (!existingNative && itemNative) ||
+        (existingNative === itemNative && !existingHasRole && itemHasRole) ||
+        (existingNative === itemNative && existingHasRole === itemHasRole && !existingLabel && !!curLabel) ||
+        (existingNative === itemNative && existingHasRole === itemHasRole && existing.el.contains(item.el));
+      if (replace) {
+        deduped[dupIdx] = item;
+      }
+    }
+  }
+
   window.__uic_els = {};
-  const elements = selected.map((item, idx) => {
+  const elements = deduped.map((item, idx) => {
     const el = item.el;
     const r = item.rect;
     const id = 'e' + (idx + 1);
