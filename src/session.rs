@@ -313,6 +313,7 @@ impl SessionError {
             },
             UicError::Timeout(m) => Self::simple("timeout", m),
             UicError::Config(m) => Self::simple("config", m),
+            UicError::Olo(m) => Self::simple("olo", m),
             UicError::Io(ioe) => Self::simple("io", &ioe.to_string()),
         }
     }

@@ -1,6 +1,6 @@
 # `uic` — Fast, Session-Based, Resilient UI Control CLI
 
-A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser (via CDP) or remote desktop (via VNC/RFB 3.8) using the **Gemini Decisions API (`gemini-decision-1`)**.
+A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser (via CDP), a native **[Olo Desktop](https://olo-desktop.com/)** session (via local Wayland compositor IPC & AccessKit widget trees), or any remote desktop (via VNC/RFB 3.8) using the **Gemini Decisions API (`gemini-decision-1`)**.
 
 ## Why `gemini-decision-1`?
 - **Speed (~150–250ms):** Single forward pass, **0 output tokens**, no JSON generation or prose parsing.
@@ -85,6 +85,36 @@ printf '{"op":"open","url":"https://example.com"}\n{"op":"eval","expression":"do
 ./target/release/uic run workflow.yaml --json
 ```
 
+### 4. Native Olo Desktop Mode (`uic olo`)
+
+When running on or alongside [Olo Desktop](https://olo-desktop.com/), `uic olo` speaks directly to Olo's local Unix sockets (`olo-wayland-*.sock` and `olo-menus-<pid>.sock`) — no VNC round-trip and no pixel guessing:
+
+- **Compositor IPC:** Window management (`windows`, `focus`, `close`, `minimize`, `zoom`, `place`, `tile`), compositor screenshots, Unicode `InsertText`, evdev key chords, and occlusion-safe window-scoped clicks (`MoveOn` + `ButtonOn`).
+- **Two-Reader Widget Tree + Set-of-Mark:** Reads live AccessKit widget trees for deterministic 0ms targeting (`--role` / `--name`), or overlays Set-of-Mark badges `[1]..[N]` for natural-language `gemini-decision-1` clicks (falling back to a 2-stage visual grid for non-Olo windows).
+- **Direct Menu-Bar Invocation:** Lists and invokes app menu commands (`menus` / `invoke`) without opening cascading dropdowns.
+- **Event-Driven Settle Detection:** Subscribes to Olo's `Painted` / `Windows` / `Focus` events (`wait-settled`) instead of fixed sleeps.
+
+![Olo Desktop mode demo](docs/olo-demo.gif)
+
+```bash
+# Auto-discovers $UIC_OLO_SOCKET, $OLO_SOCKET, or $XDG_RUNTIME_DIR/{olo-vnc/,}olo-wayland-*.sock
+./target/release/uic olo windows
+./target/release/uic olo tree
+./target/release/uic olo screenshot --window 2 --annotate -o /tmp/olo-som.jpg
+
+# Deterministic 0ms widget click (no LLM call)
+./target/release/uic olo type "1000/120"
+./target/release/uic olo click --role Button --name "="
+
+# Natural-language Set-of-Mark click via Gemini Decisions API
+./target/release/uic olo click "square root button"
+
+# Direct menu-bar command invocation & settle wait
+./target/release/uic olo menus
+./target/release/uic olo invoke "Scientific Keypad"
+./target/release/uic olo wait-settled
+```
+
 ### Example Recipe (`workflow.yaml`)
 ```yaml
 name: login-flow
@@ -112,6 +142,7 @@ steps:
 | `UIC_CHROME_PATH` | Explicit path to the Chrome executable |
 | `UIC_VNC_URL` | Default VNC endpoint (`vnc://host:port` or `ws://...`) |
 | `UIC_VNC_HOST` | Optional `host` query parameter for WebSocket VNC proxies |
+| `UIC_OLO_SOCKET` | Optional explicit path to Olo compositor socket (`olo-wayland-*.sock`) |
 
 ## Integration Tests
 

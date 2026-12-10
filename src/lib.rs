@@ -3,6 +3,7 @@ pub mod cdp;
 pub mod decisions;
 pub mod dom;
 pub mod error;
+pub mod olo;
 pub mod recipe;
 pub mod session;
 pub mod tasks;
@@ -13,6 +14,7 @@ pub use browser::{BrowserConfig, BrowserHandle, DevToolsActivePort};
 pub use cdp::{CdpClient, PageInfo, PageTarget};
 pub use decisions::DecisionsClient;
 pub use error::{Result, UicError};
+pub use olo::{OloAssertOutcome, OloChoiceOutcome, OloClickOutcome, OloClient, OloInvokeOutcome};
 pub use recipe::{Recipe, RecipeReport, RecipeStep};
 pub use session::{
     SessionBackend, SessionEnvelope, SessionError, SessionKind, SessionMetadata, SessionRequest,

@@ -36,6 +36,9 @@ pub enum UicError {
     #[error("invalid recipe or configuration: {0}")]
     Config(String),
 
+    #[error("Olo IPC error: {0}")]
+    Olo(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

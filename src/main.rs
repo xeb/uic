@@ -13,7 +13,9 @@ use uic::session::{
     SessionResponse, SessionStatus, DEFAULT_BROWSER_SESSION, DEFAULT_VNC_SESSION,
 };
 use uic::{
-    vnc, BrowserConfig, BrowserHandle, PageTarget, Recipe, TaskConfig, UicError, VncClient,
+    olo::{self, OloClient},
+    vnc, BrowserConfig, BrowserHandle, DecisionsClient, PageTarget, Recipe, TaskConfig, UicError,
+    VncClient,
 };
 
 #[derive(Debug, Parser)]
@@ -213,6 +215,16 @@ enum Commands {
         #[command(subcommand)]
         action: VncCommands,
     },
+
+    /// Native Olo Desktop control via local compositor IPC & AccessKit widget trees
+    Olo {
+        /// Path to Olo compositor socket (auto-discovered if omitted)
+        #[arg(long, env = "UIC_OLO_SOCKET")]
+        olo_socket: Option<PathBuf>,
+
+        #[command(subcommand)]
+        action: OloCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -349,6 +361,159 @@ enum VncCommands {
         question: String,
         #[arg(short = 'o', long = "option", required = true)]
         options: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OloCommands {
+    /// List open windows on the Olo desktop
+    Windows,
+
+    /// Focus/activate a window by ID or title/app_id substring
+    Focus {
+        /// Window ID or title/app_id substring
+        window: String,
+    },
+
+    /// Close a window by ID
+    Close { id: u64 },
+
+    /// Minimize a window by ID
+    Minimize { id: u64 },
+
+    /// Toggle zoom on a window by ID
+    Zoom { id: u64 },
+
+    /// Move and resize a window
+    Place {
+        id: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+
+    /// Tile all windows of an app_id
+    Tile { app_id: String },
+
+    /// Inspect Olo's live AccessKit widget tree for a window (or all native Olo surfaces)
+    Tree {
+        /// Optional window ID (defaults to focused window; pass --all for all surfaces)
+        #[arg(long)]
+        window: Option<u64>,
+        /// Dump trees for all native Olo apps & layers (including Deskbar and Desktop)
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// List menu-bar commands for an Olo window
+    Menus {
+        #[arg(long)]
+        window: Option<u64>,
+    },
+
+    /// Directly invoke a menu-bar command by command id, "Menu > Label", or label
+    Invoke {
+        command: String,
+        #[arg(long)]
+        window: Option<u64>,
+        /// Skip waiting for compositor settle after invoking
+        #[arg(long)]
+        no_settle: bool,
+    },
+
+    /// Capture a screenshot directly from Olo's compositor (optional Set-of-Mark --annotate)
+    Screenshot {
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        window: Option<u64>,
+        /// Overlay Set-of-Mark numbered badges from Olo's native widget tree
+        #[arg(long)]
+        annotate: bool,
+        #[arg(long, default_value_t = 88)]
+        quality: u8,
+    },
+
+    /// Click a widget deterministically (--role/--name, 0ms) or via Set-of-Mark + Gemini Decisions API
+    Click {
+        /// Natural-language target (omit when using --role / --name)
+        target: Option<String>,
+        #[arg(long)]
+        window: Option<u64>,
+        /// Exact widget role (e.g. Button, TextInput, MenuItem)
+        #[arg(long)]
+        role: Option<String>,
+        /// Exact or partial widget name/value
+        #[arg(long)]
+        name: Option<String>,
+        /// Match index when multiple widgets match --role/--name
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long)]
+        right: bool,
+        #[arg(long)]
+        double: bool,
+        /// Save the Set-of-Mark annotated JPEG used for targeting
+        #[arg(long)]
+        annotate_out: Option<PathBuf>,
+        /// Skip waiting for compositor settle after clicking
+        #[arg(long)]
+        no_settle: bool,
+    },
+
+    /// Click an exact logical (x, y) coordinate
+    ClickXy {
+        x: f64,
+        y: f64,
+        #[arg(long)]
+        right: bool,
+        #[arg(long)]
+        double: bool,
+        #[arg(long)]
+        no_settle: bool,
+    },
+
+    /// Inject Unicode text directly via Olo InsertText IPC (supports --text-stdin for secrets)
+    Type {
+        text: Option<String>,
+        #[arg(long)]
+        text_stdin: bool,
+        #[arg(long)]
+        submit: bool,
+        #[arg(long)]
+        no_settle: bool,
+    },
+
+    /// Send a key chord (e.g. Enter, Escape, Cmd+S, Ctrl+Shift+T)
+    Key {
+        chord: String,
+        #[arg(long)]
+        no_settle: bool,
+    },
+
+    /// Wait until Olo emits no Painted/Windows/Focus events for quiet-ms
+    WaitSettled {
+        #[arg(long, default_value_t = 250)]
+        quiet_ms: u64,
+        #[arg(long, default_value_t = 2000)]
+        max_ms: u64,
+    },
+
+    /// Assert a visual condition on the Olo desktop or a single window
+    Assert {
+        condition: String,
+        #[arg(long)]
+        window: Option<u64>,
+    },
+
+    /// Classify the Olo desktop or window state into one of the provided options (key=description)
+    Choose {
+        question: String,
+        #[arg(short = 'o', long = "option", required = true)]
+        options: Vec<String>,
+        #[arg(long)]
+        window: Option<u64>,
     },
 }
 
@@ -569,6 +734,9 @@ async fn run_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
         Commands::Vnc { .. } => {
             return run_vnc_cli(cli, sources).await;
         }
+        Commands::Olo { .. } => {
+            return run_olo_cli(cli).await;
+        }
         _ => {}
     }
 
@@ -649,7 +817,10 @@ async fn run_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
                 selector: selector.clone(),
             },
         },
-        Commands::Session { .. } | Commands::Shell { .. } | Commands::Vnc { .. } => unreachable!(),
+        Commands::Session { .. }
+        | Commands::Shell { .. }
+        | Commands::Vnc { .. }
+        | Commands::Olo { .. } => unreachable!(),
     };
 
     let mut env = SessionEnvelope::from_env(req);
@@ -1369,4 +1540,341 @@ fn print_result<T: serde::Serialize>(val: &T, as_json: bool) {
     } else {
         println!("{}", serde_json::to_string(val).unwrap());
     }
+}
+
+async fn run_olo_cli(cli: Cli) -> uic::Result<()> {
+    let as_json = cli.json;
+    let Commands::Olo { olo_socket, action } = cli.command else {
+        unreachable!();
+    };
+    let client = OloClient::discover(olo_socket.as_deref())?;
+
+    match action {
+        OloCommands::Windows => {
+            let wins = client.list_windows().await?;
+            if as_json {
+                print_result(&wins, true);
+            } else if wins.is_empty() {
+                println!("no open windows");
+            } else {
+                for w in &wins {
+                    let flags = [
+                        w.focused.then_some("focused"),
+                        w.minimized.then_some("minimized"),
+                        w.zoomed.then_some("zoomed"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(",");
+                    let flag_str = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{flags}]")
+                    };
+                    println!(
+                        "#{} ({}) \"{}\"{flag_str}",
+                        w.id, w.app_id, w.title
+                    );
+                }
+            }
+        }
+        OloCommands::Focus { window } => {
+            let win = if let Ok(id) = window.parse::<u64>() {
+                client.resolve_window(Some(id), None).await?
+            } else {
+                client.resolve_window(None, Some(&window)).await?
+            }
+            .ok_or_else(|| UicError::TargetNotFound(format!("window '{window}' not found")))?;
+            client.activate(win.id).await?;
+            print_result(&serde_json::json!({"ok": true, "window": win}), as_json);
+        }
+        OloCommands::Close { id } => {
+            client.close(id).await?;
+            print_result(&serde_json::json!({"ok": true, "closed": id}), as_json);
+        }
+        OloCommands::Minimize { id } => {
+            client.minimize(id).await?;
+            print_result(&serde_json::json!({"ok": true, "minimized": id}), as_json);
+        }
+        OloCommands::Zoom { id } => {
+            client.zoom(id).await?;
+            print_result(&serde_json::json!({"ok": true, "zoomed": id}), as_json);
+        }
+        OloCommands::Place {
+            id,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            client.place(id, x, y, width, height).await?;
+            print_result(
+                &serde_json::json!({"ok": true, "id": id, "x": x, "y": y, "width": width, "height": height}),
+                as_json,
+            );
+        }
+        OloCommands::Tile { app_id } => {
+            client.tile_app(&app_id).await?;
+            print_result(&serde_json::json!({"ok": true, "tiled": app_id}), as_json);
+        }
+        OloCommands::Tree { window, all } => {
+            if all {
+                let all_trees = client.all_native_trees().await?;
+                if as_json {
+                    print_result(&all_trees, true);
+                } else {
+                    for (pid, tree) in &all_trees {
+                        println!("[pid {pid}]\n{}", olo::format_tree_outline(std::slice::from_ref(tree)));
+                    }
+                }
+            } else {
+                let win = client
+                    .resolve_window(window, None)
+                    .await?
+                    .ok_or_else(|| UicError::TargetNotFound("no target window found".into()))?;
+                let trees = client.window_trees(&win).await?;
+                if as_json {
+                    print_result(&serde_json::json!({"window": win, "trees": trees}), true);
+                } else if trees.is_empty() {
+                    println!(
+                        "window #{} ({}) has no native Olo AccessKit tree",
+                        win.id, win.app_id
+                    );
+                } else {
+                    println!("{}", olo::format_tree_outline(&trees));
+                }
+            }
+        }
+        OloCommands::Menus { window } => {
+            let win = client
+                .resolve_window(window, None)
+                .await?
+                .ok_or_else(|| UicError::TargetNotFound("no target window found".into()))?;
+            let menus = client.menus(&win).await?;
+            if as_json {
+                print_result(&menus, true);
+            } else {
+                for e in &menus.entries {
+                    let path = if e.path.is_empty() {
+                        e.label.clone()
+                    } else {
+                        format!("{} > {}", e.path.join(" > "), e.label)
+                    };
+                    let keys = e
+                        .keys
+                        .as_deref()
+                        .map(|k| format!("  ({k})"))
+                        .unwrap_or_default();
+                    let dis = if e.enabled { "" } else { " [disabled]" };
+                    println!("{path}  [{}]{keys}{dis}", e.command);
+                }
+            }
+        }
+        OloCommands::Invoke {
+            command,
+            window,
+            no_settle,
+        } => {
+            let win = client
+                .resolve_window(window, None)
+                .await?
+                .ok_or_else(|| UicError::TargetNotFound("no target window found".into()))?;
+            let out = client.invoke_menu(&win, &command, !no_settle).await?;
+            print_result(&out, as_json);
+        }
+        OloCommands::Screenshot {
+            out,
+            window,
+            annotate,
+            quality,
+        } => {
+            let bytes = if annotate {
+                let win = client
+                    .resolve_window(window, None)
+                    .await?
+                    .ok_or_else(|| UicError::TargetNotFound("no target window found".into()))?;
+                let trees = client.window_trees(&win).await?;
+                let elements = olo::trees_to_actionable(&win, &trees, window.is_none());
+                let (raw_jpeg, img_w, img_h) = client.screenshot_jpeg(window, quality).await?;
+                let (vw, vh) = if window.is_some() {
+                    let fw = win
+                        .frame
+                        .as_ref()
+                        .map(|f| f.width as f64)
+                        .filter(|&v| v > 0.0)
+                        .unwrap_or(img_w as f64);
+                    let fh = win
+                        .frame
+                        .as_ref()
+                        .map(|f| f.height as f64)
+                        .filter(|&v| v > 0.0)
+                        .unwrap_or(img_h as f64);
+                    (fw, fh)
+                } else {
+                    let scale = client
+                        .outputs()
+                        .await
+                        .ok()
+                        .and_then(|o| o.first().map(|x| x.scale))
+                        .filter(|&s| s > 0.0)
+                        .unwrap_or(1.0);
+                    (img_w as f64 / scale, img_h as f64 / scale)
+                };
+                uic::vision::annotate_screenshot_jpeg(&raw_jpeg, &elements, vw, vh, quality)?
+            } else {
+                let ext = out
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if ext == "jpg" || ext == "jpeg" {
+                    client.screenshot_jpeg(window, quality).await?.0
+                } else {
+                    client.screenshot_png(window).await?
+                }
+            };
+            tokio::fs::write(&out, &bytes)
+                .await
+                .map_err(|e| UicError::Olo(format!("failed to write {}: {e}", out.display())))?;
+            print_result(
+                &serde_json::json!({"ok": true, "path": out, "bytes": bytes.len(), "annotated": annotate}),
+                as_json,
+            );
+        }
+        OloCommands::Click {
+            target,
+            window,
+            role,
+            name,
+            index,
+            right,
+            double,
+            annotate_out,
+            no_settle,
+        } => {
+            if role.is_some() || name.is_some() {
+                let win = client
+                    .resolve_window(window, None)
+                    .await?
+                    .ok_or_else(|| UicError::TargetNotFound("no target window found".into()))?;
+                let out = client
+                    .click_node(
+                        &win,
+                        role.as_deref(),
+                        name.as_deref(),
+                        index,
+                        right,
+                        double,
+                        !no_settle,
+                    )
+                    .await?;
+                print_result(&out, as_json);
+            } else if let Some(target_desc) = target {
+                let decisions = DecisionsClient::from_env()?;
+                let out = client
+                    .click_target(
+                        &decisions,
+                        &target_desc,
+                        window,
+                        right,
+                        double,
+                        !no_settle,
+                        annotate_out.as_deref(),
+                    )
+                    .await?;
+                print_result(&out, as_json);
+            } else {
+                return Err(UicError::Config(
+                    "provide either a natural-language <TARGET> or --role/--name".into(),
+                ));
+            }
+        }
+        OloCommands::ClickXy {
+            x,
+            y,
+            right,
+            double,
+            no_settle,
+        } => {
+            client.click_xy(x, y, right, double).await?;
+            let settled = if !no_settle {
+                client
+                    .wait_settled(Duration::from_millis(250), Duration::from_secs(2))
+                    .await
+            } else {
+                false
+            };
+            print_result(
+                &serde_json::json!({"ok": true, "x": x, "y": y, "settled": settled}),
+                as_json,
+            );
+        }
+        OloCommands::Type {
+            text,
+            text_stdin,
+            submit,
+            no_settle,
+        } => {
+            let value = read_text_or_stdin(text, text_stdin)?;
+            client.insert_text(&value).await?;
+            if submit {
+                client.press_key_chord("Enter").await?;
+            }
+            let settled = if !no_settle {
+                client
+                    .wait_settled(Duration::from_millis(250), Duration::from_secs(2))
+                    .await
+            } else {
+                false
+            };
+            print_result(
+                &serde_json::json!({"ok": true, "chars": value.chars().count(), "submitted": submit, "settled": settled}),
+                as_json,
+            );
+        }
+        OloCommands::Key { chord, no_settle } => {
+            client.press_key_chord(&chord).await?;
+            let settled = if !no_settle {
+                client
+                    .wait_settled(Duration::from_millis(250), Duration::from_secs(2))
+                    .await
+            } else {
+                false
+            };
+            print_result(
+                &serde_json::json!({"ok": true, "chord": chord, "settled": settled}),
+                as_json,
+            );
+        }
+        OloCommands::WaitSettled { quiet_ms, max_ms } => {
+            let settled = client
+                .wait_settled(
+                    Duration::from_millis(quiet_ms),
+                    Duration::from_millis(max_ms),
+                )
+                .await;
+            print_result(&serde_json::json!({"settled": settled}), as_json);
+        }
+        OloCommands::Assert { condition, window } => {
+            let decisions = DecisionsClient::from_env()?;
+            let out = client.assert_condition(&decisions, &condition, window).await?;
+            print_result(&out, as_json);
+            if !out.passed {
+                std::process::exit(2);
+            }
+        }
+        OloCommands::Choose {
+            question,
+            options,
+            window,
+        } => {
+            let decisions = DecisionsClient::from_env()?;
+            let map = parse_criteria(options);
+            let out = client.choose(&decisions, &question, map, window).await?;
+            print_result(&out, as_json);
+        }
+    }
+
+    Ok(())
 }
