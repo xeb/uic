@@ -2,6 +2,8 @@
 
 A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser (via CDP), a native **[Olo Desktop](https://olo-desktop.com/)** session (via local Wayland compositor IPC & AccessKit widget trees), or any remote desktop (via VNC/RFB 3.8) using the **Gemini Decisions API (`gemini-decision-1`)**.
 
+For AI coding agents: see [llms.txt](llms.txt) for a complete, machine-friendly CLI, JSONL, recipe, and IPC reference.
+
 ## Why `gemini-decision-1`?
 - **Speed (~150–250ms):** Single forward pass, **0 output tokens**, no JSON generation or prose parsing.
 - **UI-Change Resilience:** Zero hardcoded CSS/XPath selectors. Every step extracts live visible actionable DOM + Shadow DOM + iframe elements, overlays Set-of-Mark badges `[1]..[N]` in-memory onto a JPEG screenshot (zero DOM mutation), and evaluates `target` (`choice`) + `blocked` (`noul`) in one request.

@@ -1,0 +1,292 @@
+# uic — UI Control CLI & Rust Library
+
+> Fast, pure-Rust, selector-free UI control CLI and library for AI agents. Drives **Chrome** (via CDP), **[Olo Desktop](https://olo-desktop.com/)** (via local Wayland compositor IPC & AccessKit widget trees), and any **VNC / RFB 3.8** desktop (over TCP or WebSocket), powered by the **Gemini Decisions API (`gemini-decision-1`)**.
+
+Repository: https://github.com/xeb/uic  
+License: MIT  
+Binary: `uic` (pure Rust, zero Node/Python/OpenSSL runtime dependencies; beware Linux Qt5's `/usr/bin/uic` — install to `~/.local/bin/uic` or `~/.cargo/bin/uic` ahead of `/usr/bin`).
+
+---
+
+## Choosing the Right Mode
+
+| Target | Mode | Speed / Cost | How Targeting Works |
+| --- | --- | --- | --- |
+| Web pages in Chrome | **Chrome CDP** (`uic open`, `click`, `type`, …) | ~150–250ms (`gemini-decision-1`) | Live DOM + Shadow DOM + cross-origin iframe extraction + in-memory Set-of-Mark `[1]..[N]` |
+| Native Olo Desktop apps | **Olo IPC** (`uic olo …`) | **0ms / $0** for `--role`/`--name` & `invoke`; ~200ms for natural-language `click` | Direct Unix sockets (`olo-wayland-*.sock` + `olo-menus-<pid>.sock`) AccessKit widget tree + Set-of-Mark + `Painted` settle detection |
+| Arbitrary macOS / Windows / X11 / Wayland desktop | **VNC** (`uic vnc …`) | ~300–500ms (2-stage grid) | RFB 3.8 over TCP or WebSocket + 2-stage coarse-to-fine visual grid |
+
+Prefer **Chrome CDP** for web content (even when Chrome runs inside Olo or VNC), **Olo IPC** for native Olo apps and window management, and **VNC** when no DOM or AccessKit tree is available.
+
+---
+
+## Installation & Build
+
+```bash
+git clone https://github.com/xeb/uic && cd uic
+cargo build --release
+cp target/release/uic ~/.local/bin/uic   # or: cargo install --path .
+```
+
+Required environment variable for vision / Decisions API calls (`click "<description>"`, `assert`, `wait-for`, `choose`, `select`):
+
+```bash
+export GEMINI_API_KEY="your-api-key"
+```
+
+Deterministic commands (`uic olo windows|tree|menus|invoke|click --role --name|type|key|screenshot|wait-settled`, `uic open|tabs|eval|screenshot`, `uic vnc screenshot|click-xy|type|key`) do **not** require `GEMINI_API_KEY`.
+
+---
+
+## Global Options
+
+Place global options before or after the subcommand:
+
+- `--json` — Pretty-printed JSON output (recommended for agents).
+- `--session <NAME>` (`UIC_SESSION`) — Target a named persistent session (auto-uses active `default` or `vnc` session if running).
+- `--no-session` — Bypass any running persistent session and execute one-shot.
+- `--auto-connect` — Attach to an already-running Chrome via `DevToolsActivePort` (works with `chrome://inspect/#remote-debugging`, which returns 404 on `/json/list` and prompts once per WebSocket).
+- `--cdp-url <URL>` (`UIC_CDP_URL`) — Attach to Chrome DevTools (`http://127.0.0.1:9222`, `ws://.../devtools/browser/...`, or path to `DevToolsActivePort`).
+- `--connect-timeout-ms <MS>` — CDP connect / approval prompt timeout (default `60000`).
+- `--headless` / `--no-auto-xvfb` — Control Chrome launch display behavior.
+- `--chrome-path <PATH>` (`UIC_CHROME_PATH`) — Explicit Chrome executable path.
+- `--use-default-profile` / `--profile-directory <DIR>` / `--user-data-dir <DIR>` — Chrome profile selection.
+- `--url <URL>` — Navigate to URL before executing the command.
+- `--min-confidence <0.0..1.0>` — Calibrated confidence threshold before acting (default `0.55`).
+
+---
+
+## 1. Persistent Sessions (`uic session`) & Piped Shell (`uic shell`)
+
+Sessions hold **one persistent browser-level CDP WebSocket** (or VNC connection) alive in a background Unix-socket daemon (`$XDG_RUNTIME_DIR/uic/`), avoiding repeated Chrome approval prompts and startup latency.
+
+```bash
+# Start a Chrome session
+uic session start --auto-connect
+uic session start --cdp-url http://127.0.0.1:9222
+uic session start --url https://example.com
+uic session start --name work --cdp-url http://127.0.0.1:9222
+
+# Start a VNC session
+uic session start --vnc --vnc-url vnc://127.0.0.1:5900
+uic session start --vnc --vnc-url ws://127.0.0.1:7440/ws --host localhost
+
+# Inspect / stop sessions (stopping an attached session leaves Chrome running)
+uic session list --json
+uic session status --json
+uic session stop
+uic session stop --name work
+uic session attach
+```
+
+### Machine-Readable JSONL Shell (`uic shell --jsonl`)
+
+Run multiple operations over a single connection with one JSON object per line on stdin and one JSON response per line on stdout:
+
+```bash
+printf '%s\n' \
+  '{"op":"open","url":"https://example.com"}' \
+  '{"op":"eval","expression":"document.title"}' \
+  '{"op":"assert","condition":"Example Domain heading is visible"}' \
+  | uic shell --jsonl --direct --cdp-url http://127.0.0.1:9222
+```
+
+Supported JSONL `op` values: `status`, `open`, `click`, `type`, `select`, `scroll`, `key`, `assert`, `wait_for`, `choose`, `run`, `inspect`, `screenshot`, `eval`, `tabs`, `tab_new`, `tab_select`, `tab_close`, `vnc_screenshot`, `vnc_click`, `vnc_click_xy`, `vnc_type`, `vnc_key`, `vnc_assert`, `vnc_choose`.
+
+---
+
+## 2. Chrome CDP Mode
+
+All commands automatically reuse the active `default` session when running, or connect one-shot via `--cdp-url` / `--auto-connect` / managed Chrome.
+
+```bash
+# Navigation & inspection
+uic open https://app.example.com
+uic inspect --json --screenshot-out /tmp/annotated.jpg
+uic screenshot -o /tmp/page.jpg --annotate --quality 85
+uic eval "document.title"
+
+# Selector-free actions (pierces open Shadow DOM and cross-origin iframes)
+uic click "Sign In button"
+uic type "Email address input" "ada@example.com" --submit
+printf '%s' "$SECRET" | uic type "Password input" --text-stdin --submit
+uic type "OTP code input" "123456" --no-clear   # for auto-advancing OTP fields
+uic select "Country dropdown" "United States"
+uic scroll 600                                   # positive = down, negative = up
+uic key Enter                                    # Enter, Escape, Tab, Backspace, Space, Up, Down, Left, Right
+
+# Verification & branching (exit code 2 when assert fails)
+uic assert "Dashboard is visible" --json
+uic wait-for "Order confirmed banner is visible" --timeout-ms 10000 --poll-ms 250
+uic choose "What state is the login page in?" \
+  -o logged_in="User dashboard is shown" \
+  -o login_form="Email/password form is shown" \
+  -o mfa="Two-factor verification prompt is shown"
+
+# Tab management over the same browser-level WebSocket
+uic tabs --json
+uic tab new https://example.com
+uic tab select 1
+uic tab close 2
+```
+
+---
+
+## 3. Native Olo Desktop Mode (`uic olo`)
+
+Connects directly over local Unix sockets to Olo's Wayland compositor (`olo-wayland-*.sock`) and per-app AccessKit/menu sockets (`olo-menus-<pid>.sock`).
+
+**Socket auto-discovery order:**
+1. `--olo-socket <PATH>`
+2. `UIC_OLO_SOCKET`
+3. `OLO_SOCKET`
+4. `$XDG_RUNTIME_DIR/olo-vnc/olo-wayland-*.sock`
+5. `$XDG_RUNTIME_DIR/olo-wayland-*.sock`
+
+### Window Management
+```bash
+uic olo windows --json                          # list id, app_id, title, pid, frame, content, focused
+uic olo focus "DeskCalc"                        # focus by window ID or title/app_id substring
+uic olo place 2 100 100 800 600                 # move & resize window id 2
+uic olo zoom 2                                  # toggle zoom
+uic olo minimize 2                              # minimize
+uic olo close 2                                 # close
+uic olo tile olo.tracker                        # tile all windows of an app_id
+```
+
+### Two-Reader AccessKit Tree & Screenshots
+```bash
+uic olo tree                                    # focused window's AccessKit widget tree
+uic olo tree --window 2 --json                  # specific window as JSON
+uic olo tree --all                              # all native Olo apps & layers (Deskbar, Desktop, etc.)
+uic olo screenshot -o /tmp/desktop.png          # full compositor PNG screenshot
+uic olo screenshot --window 2 -o /tmp/win.png   # single window (includes yellow BeOS tab & border)
+uic olo screenshot --window 2 --annotate -o /tmp/som.jpg   # Set-of-Mark [1]..[N] overlay
+```
+
+### Clicking, Typing, Keys & Direct Menu Invocation
+```bash
+# Deterministic 0ms click by AccessKit role/name (occlusion-safe MoveOn + ButtonOn; no LLM call)
+uic olo click --role Button --name "="
+uic olo click --window 2 --role Button --name "7" --index 0 --double
+
+# Natural-language Set-of-Mark click via Gemini Decisions API
+# (uses AccessKit widget bounding boxes; falls back to 2-stage visual grid on non-Olo windows)
+uic olo click "square root button" --annotate-out /tmp/choice.jpg
+
+# Raw logical coordinate click
+uic olo click-xy 400 300 --right
+
+# Direct Unicode text injection (InsertText IPC; use --text-stdin for secrets)
+uic olo type "1000/120" --submit
+printf '%s' "$SECRET" | uic olo type --text-stdin --submit
+
+# Key chords (evdev codes; Cmd = Super/Meta)
+uic olo key Enter
+uic olo key Cmd+S
+uic olo key Ctrl+Shift+T
+
+# Menu-bar introspection & direct invocation (no cascading dropdown clicking)
+uic olo menus --window 2
+uic olo invoke "Scientific Keypad" --window 2
+uic olo invoke "File > New Folder"
+```
+
+### Event-Driven Settle Detection & Visual Checks
+By default, `click`, `click-xy`, `type`, `key`, and `invoke` subscribe to Olo's `Painted`, `Windows`, and `Focus` events and wait for 250ms of quiet (up to 2000ms). Pass `--no-settle` to skip waiting, or call explicitly:
+
+```bash
+uic olo wait-settled --quiet-ms 250 --max-ms 2000
+uic olo assert "DeskCalc displays 8.33333333333333" --window 2
+uic olo choose "Which keypad is open?" -o basic="Basic keypad" -o sci="Scientific keypad" --window 2
+```
+
+---
+
+## 4. VNC Desktop Mode (`uic vnc`)
+
+Controls any remote desktop over RFB 3.8 (raw TCP `vnc://host:port` or WebSocket `ws://host:port/ws?host=id`).
+
+```bash
+uic vnc --vnc-url 'ws://127.0.0.1:7440/ws?host=localhost' screenshot -o /tmp/vnc.jpg
+uic vnc --vnc-url vnc://127.0.0.1:5900 click "System Settings icon"
+uic vnc --vnc-url vnc://127.0.0.1:5900 click-xy 640 360
+uic vnc --vnc-url vnc://127.0.0.1:5900 type "hello" --clear --submit
+printf '%s' "$SECRET" | uic vnc --vnc-url vnc://127.0.0.1:5900 type --text-stdin --submit
+uic vnc --vnc-url vnc://127.0.0.1:5900 key Enter
+uic vnc --vnc-url vnc://127.0.0.1:5900 assert "Settings window is open"
+uic vnc --vnc-url vnc://127.0.0.1:5900 choose "Screen state?" -o locked="Lock screen" -o desktop="Logged in"
+```
+
+---
+
+## 5. Multi-Step Recipes (`uic run`)
+
+Execute declarative YAML or JSON workflows against Chrome CDP (`uic run workflow.yaml --json`).
+
+```yaml
+name: login-flow
+steps:
+  - action: open
+    url: https://app.example.com/login
+  - action: type
+    target: Work Email input
+    text: ada@example.com
+    clear: true
+    submit: false
+  - action: click
+    target: Sign In button
+  - action: wait_for
+    condition: Dashboard heading is visible
+    timeout_ms: 8000
+  - action: select
+    target: Workspace dropdown
+    option: Production
+  - action: scroll
+    delta_y: 600
+  - action: assert
+    condition: Active deployments table is visible
+```
+
+Supported `action` values: `open`, `click`, `type` (`clear` default `true`, `submit` default `false`), `select`, `scroll`, `assert`, `wait_for` (`timeout_ms` default `5000`).
+
+---
+
+## Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `GEMINI_API_KEY` | API key for the Gemini Decisions API (`gemini-decision-1`) |
+| `UIC_DECISIONS_URL` | Override Decisions API endpoint (default: `https://generativelanguage.googleapis.com/v1beta/decisions`) |
+| `UIC_SESSION` | Default named persistent session |
+| `UIC_SESSION_DIR` | Override Unix-socket & log directory for sessions (default: `$XDG_RUNTIME_DIR/uic`) |
+| `UIC_CDP_URL` | Default Chrome DevTools endpoint (`http://...`, `ws://...`, or `DevToolsActivePort` path) |
+| `UIC_CHROME_PATH` | Explicit Chrome binary path |
+| `UIC_VNC_URL` | Default VNC endpoint (`vnc://...` or `ws://...`) |
+| `UIC_VNC_HOST` | Optional `host` query parameter for WebSocket VNC proxies |
+| `UIC_OLO_SOCKET` | Explicit path to Olo compositor socket (`olo-wayland-*.sock`) |
+| `OLO_SOCKET` | Standard Olo compositor socket env var (checked after `UIC_OLO_SOCKET`) |
+
+---
+
+## Agent Best Practices & Exit Codes
+
+- **Exit codes:** `0` = success; `1` = operational/connection/target error; `2` = `assert` evaluated to `false` (condition not met).
+- **Never pass secrets in CLI arguments:** Always pipe passwords, API keys, or OTPs via `--text-stdin` (available on `uic type`, `uic olo type`, and `uic vnc type`) so they never appear in `argv`, process lists, or shell history.
+- **Always pass `--json`** when parsing output programmatically.
+- **Inspect before acting on unfamiliar UIs:** Use `uic inspect --json` (Chrome) or `uic olo tree --json` / `uic olo menus --json` (Olo) to see exact available controls, then use deterministic `uic olo click --role ... --name ...` or `uic olo invoke ...` whenever possible.
+- **Library usage:** Add `uic` as a Rust crate dependency to access `UicSession`, `CdpClient`, `DecisionsClient`, `OloClient`, `VncClient`, `TaskRunner`, and `Recipe` directly from Rust.
+
+---
+
+## Key Source Files
+
+- `src/main.rs` — CLI argument parser, subcommands, and `uic shell` REPL/JSONL loop
+- `src/olo.rs` — Native Olo Desktop IPC client (`olo-wayland-*.sock`, `olo-menus-<pid>.sock`), AccessKit Set-of-Mark, menu invocation, settle detection
+- `src/cdp.rs` & `src/browser.rs` — Persistent Chrome DevTools Protocol client & `DevToolsActivePort` auto-attach
+- `src/dom.rs` — Shadow DOM + cross-origin iframe actionable element extractor
+- `src/vision.rs` — In-memory Set-of-Mark badge renderer & 2-stage coarse-to-fine grid overlay
+- `src/decisions.rs` — Gemini Decisions API (`gemini-decision-1`) client (`Noul` and `Choice` questions)
+- `src/vnc.rs` — Pure-Rust RFB 3.8 VNC client (TCP & WebSocket)
+- `src/session.rs` — Background Unix-socket session daemon
+- `src/recipe.rs` — YAML/JSON multi-step workflow runner
