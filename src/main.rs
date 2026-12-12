@@ -10,22 +10,24 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use uic::dom::PageSnapshot;
 use uic::session::{
     self, ServeTarget, SessionBackend, SessionEnvelope, SessionMetadata, SessionRequest,
-    SessionResponse, SessionStatus, DEFAULT_BROWSER_SESSION, DEFAULT_VNC_SESSION,
+    SessionResponse, SessionStatus, DEFAULT_BROWSER_SESSION, DEFAULT_RDP_SESSION,
+    DEFAULT_VNC_SESSION,
 };
 use uic::{
     olo::{self, OloClient},
-    vnc, BrowserConfig, BrowserHandle, DecisionsClient, PageTarget, Recipe, TaskConfig, UicError,
-    VncClient,
+    rdp::{self, RdpClient, RdpConfig, RdpMouseButton, RdpSecurity},
+    rdp_transfer, vnc, BrowserConfig, BrowserHandle, DecisionsClient, PageTarget, Recipe,
+    TaskConfig, UicError, VncClient,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "uic",
     version,
-    about = "Fast, session-based, UI-change-resilient browser & VNC control CLI powered by Chrome CDP + Gemini Decisions API"
+    about = "Fast, session-based, UI-change-resilient browser, VNC, RDP & Olo control CLI powered by Chrome CDP + Gemini Decisions API"
 )]
 struct Cli {
-    /// Target a named persistent session (default: auto-use running "default" / "vnc" session if active)
+    /// Target a named persistent session (default: auto-use running "default" / "vnc" / "rdp" session if active)
     #[arg(long, env = "UIC_SESSION", global = true)]
     session: Option<String>,
 
@@ -89,7 +91,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Manage persistent browser and VNC sessions (keeps one WebSocket / connection alive across CLI calls)
+    /// Manage persistent browser, VNC, and RDP sessions (keeps one WebSocket / connection alive across CLI calls)
     Session {
         #[command(subcommand)]
         action: SessionCommands,
@@ -116,6 +118,13 @@ enum Commands {
         /// Optional host query parameter for WebSocket VNC proxies (used with --vnc)
         #[arg(long, env = "UIC_VNC_HOST")]
         host: Option<String>,
+
+        /// Start a direct RDP shell instead of Chrome
+        #[arg(long, conflicts_with = "vnc")]
+        rdp: bool,
+
+        #[command(flatten)]
+        rdp_args: RdpConnectArgs,
     },
 
     /// Navigate to a URL
@@ -216,6 +225,15 @@ enum Commands {
         action: VncCommands,
     },
 
+    /// Control a remote desktop over RDP (TLS + NLA/CredSSP, RDPDR drive shares, CLIPRDR clipboard & file transfers)
+    Rdp {
+        #[command(flatten)]
+        connect: RdpConnectArgs,
+
+        #[command(subcommand)]
+        action: RdpCommands,
+    },
+
     /// Native Olo Desktop control via local compositor IPC & AccessKit widget trees
     Olo {
         /// Path to Olo compositor socket (auto-discovered if omitted)
@@ -227,11 +245,54 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Clone, clap::Args)]
+struct RdpConnectArgs {
+    /// RDP endpoint URL (e.g. rdp://10.0.0.5:3389 or 10.0.0.5:3389)
+    #[arg(long, env = "UIC_RDP_URL", default_value = rdp::DEFAULT_RDP_URL)]
+    rdp_url: String,
+
+    /// RDP username (supports DOMAIN\user or user@domain.com)
+    #[arg(short = 'u', long, env = "UIC_RDP_USERNAME")]
+    username: Option<String>,
+
+    /// RDP password (prefer --password-stdin or UIC_RDP_PASSWORD to avoid exposing secrets in argv)
+    #[arg(short = 'p', long, env = "UIC_RDP_PASSWORD")]
+    password: Option<String>,
+
+    /// Read RDP password from stdin (trimmed of trailing newline; safe for secrets)
+    #[arg(long)]
+    password_stdin: bool,
+
+    /// Optional Windows/AD domain name
+    #[arg(short = 'd', long, env = "UIC_RDP_DOMAIN")]
+    domain: Option<String>,
+
+    /// Requested remote desktop width in pixels
+    #[arg(long, env = "UIC_RDP_WIDTH", default_value_t = rdp::DEFAULT_RDP_WIDTH)]
+    width: u16,
+
+    /// Requested remote desktop height in pixels
+    #[arg(long, env = "UIC_RDP_HEIGHT", default_value_t = rdp::DEFAULT_RDP_HEIGHT)]
+    height: u16,
+
+    /// RDP security protocol: auto (NLA with TLS fallback), nla (CredSSP only), or tls (SSL/TLS only)
+    #[arg(long, env = "UIC_RDP_SECURITY", default_value = "auto")]
+    security: String,
+
+    /// Enforce strict TLS certificate chain & hostname verification (default accepts self-signed RDP certs)
+    #[arg(long, env = "UIC_RDP_STRICT_TLS")]
+    strict_tls: bool,
+
+    /// Redirect a local directory into the remote desktop as \\tsclient\<name> (repeatable; format: [NAME=]PATH)
+    #[arg(long = "share-dir", value_name = "[NAME=]PATH")]
+    share_dirs: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum SessionCommands {
-    /// Start a persistent background session daemon holding a single Chrome CDP or VNC connection
+    /// Start a persistent background session daemon holding a single Chrome CDP, VNC, or RDP connection
     Start {
-        /// Session name (default: "default" for browser, "vnc" for --vnc)
+        /// Session name (default: "default" for browser, "vnc" for --vnc, "rdp" for --rdp)
         #[arg(long)]
         name: Option<String>,
 
@@ -258,6 +319,13 @@ enum SessionCommands {
         /// Optional host query parameter for WebSocket VNC proxies (used with --vnc)
         #[arg(long, env = "UIC_VNC_HOST")]
         host: Option<String>,
+
+        /// Start a persistent RDP session instead of a Chrome browser session
+        #[arg(long, conflicts_with = "vnc")]
+        rdp: bool,
+
+        #[command(flatten)]
+        rdp_args: RdpConnectArgs,
     },
 
     /// Stop a running persistent session (only closes Chrome if uic launched it)
@@ -307,6 +375,10 @@ enum SessionCommands {
         vnc_url: String,
         #[arg(long, env = "UIC_VNC_HOST")]
         host: Option<String>,
+        #[arg(long, conflicts_with = "vnc")]
+        rdp: bool,
+        #[command(flatten)]
+        rdp_args: RdpConnectArgs,
     },
 }
 
@@ -361,6 +433,186 @@ enum VncCommands {
         question: String,
         #[arg(short = 'o', long = "option", required = true)]
         options: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RdpCommands {
+    /// Capture a screenshot of the RDP desktop (PNG if .png extension, otherwise JPEG)
+    Screenshot {
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 85)]
+        quality: u8,
+        /// Request a full redraw from the RDP server before capturing
+        #[arg(long)]
+        refresh: bool,
+    },
+
+    /// Visually locate and click a target using Gemini Decisions API (2-stage coarse-to-fine grid)
+    Click {
+        target: String,
+        #[arg(long)]
+        right: bool,
+        #[arg(long)]
+        middle: bool,
+        #[arg(long)]
+        double: bool,
+    },
+
+    /// Click an exact (x, y) pixel coordinate
+    ClickXy {
+        x: u16,
+        y: u16,
+        #[arg(long)]
+        right: bool,
+        #[arg(long)]
+        middle: bool,
+        #[arg(long)]
+        double: bool,
+    },
+
+    /// Move the mouse cursor to (x, y)
+    Move { x: u16, y: u16 },
+
+    /// Drag from (x1, y1) to (x2, y2)
+    Drag {
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        #[arg(long)]
+        right: bool,
+        #[arg(long)]
+        middle: bool,
+    },
+
+    /// Scroll the mouse wheel (positive = down/right, negative = up/left)
+    Scroll {
+        #[arg(default_value_t = 3, allow_hyphen_values = true)]
+        delta: i32,
+        #[arg(long)]
+        x: Option<u16>,
+        #[arg(long)]
+        y: Option<u16>,
+        #[arg(long)]
+        horizontal: bool,
+    },
+
+    /// Type Unicode text into the remote desktop (supports --text-stdin for secrets)
+    Type {
+        text: Option<String>,
+        #[arg(long)]
+        text_stdin: bool,
+        /// Select all (Ctrl+A) and Backspace before typing
+        #[arg(long)]
+        clear: bool,
+        /// Press Enter after typing
+        #[arg(long)]
+        submit: bool,
+    },
+
+    /// Send a key or chord (e.g. Enter, Escape, Ctrl+C, Alt+F4, Win+R, Ctrl+Shift+Esc)
+    Key { chord: String },
+
+    /// Request a dynamic desktop resize over MS-RDPEDISP
+    Resize { width: u16, height: u16 },
+
+    /// Assert a visual condition on the RDP desktop using Gemini Decisions API
+    Assert { condition: String },
+
+    /// Classify the RDP desktop state into one of the provided options (key=description)
+    Choose {
+        question: String,
+        #[arg(short = 'o', long = "option", required = true)]
+        options: Vec<String>,
+    },
+
+    /// Manage RDPDR redirected local directories (\\tsclient\<name>)
+    Share {
+        #[command(subcommand)]
+        action: RdpShareCommands,
+    },
+
+    /// Read/write remote RDP clipboard text and transfer copied files over CLIPRDR
+    Clipboard {
+        #[command(subcommand)]
+        action: RdpClipboardCommands,
+    },
+
+    /// Download a remote file or directory from Windows over RDP (uses RDPDR with CLIPRDR fallback)
+    Download {
+        /// Remote Windows file or directory path (e.g. "C:\Users\alice\Documents\report.xlsx")
+        remote_path: String,
+        /// Local destination file or directory path
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Maximum time in milliseconds to wait for transfer completion
+        #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
+    },
+
+    /// Upload a local file or directory to a Windows directory over RDP (RDPDR)
+    Upload {
+        /// Local file or directory path to upload
+        local_path: PathBuf,
+        /// Remote Windows destination directory (e.g. "C:\Users\alice\Desktop")
+        remote_dir: String,
+        /// Maximum time in milliseconds to wait for transfer completion
+        #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RdpShareCommands {
+    /// List redirected local directories currently mounted on the RDP session
+    List,
+
+    /// Dynamically mount a local directory as \\tsclient\<name> in the active RDP session
+    Add {
+        /// Local directory path to share
+        path: PathBuf,
+        /// Optional share name (defaults to directory basename)
+        #[arg(long)]
+        name: Option<String>,
+        /// Create the local directory if it does not exist yet
+        #[arg(long)]
+        create: bool,
+    },
+
+    /// Dynamically unmount a redirected local directory by share name
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum RdpClipboardCommands {
+    /// Get current remote desktop text clipboard (CF_UNICODETEXT / CF_TEXT)
+    Get,
+
+    /// Set remote desktop text clipboard (paste on remote with Ctrl+V)
+    Set {
+        /// Text to put on clipboard (omit if using --text-stdin)
+        text: Option<String>,
+        /// Read clipboard text from stdin
+        #[arg(long)]
+        text_stdin: bool,
+    },
+
+    /// List files currently copied on the remote Windows clipboard (FileGroupDescriptorW)
+    Files,
+
+    /// Download all files currently copied on the remote Windows clipboard into a local directory
+    Download {
+        /// Local directory to write downloaded clipboard files into
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
+    /// Stage local file(s) or directory(s) onto the RDP clipboard (paste on Windows with Ctrl+V)
+    Stage {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -580,11 +832,16 @@ enum ShellCommands {
         #[command(subcommand)]
         action: VncCommands,
     },
+    Rdp {
+        #[command(subcommand)]
+        action: RdpCommands,
+    },
 }
 
 struct CliSources {
     explicit_browser_cli: bool,
     explicit_vnc_cli: bool,
+    explicit_rdp_cli: bool,
     explicit_min_confidence: bool,
 }
 
@@ -611,11 +868,32 @@ fn inspect_sources(matches: &clap::ArgMatches) -> CliSources {
         })
         .unwrap_or(false);
 
+    let explicit_rdp_cli = matches
+        .subcommand_matches("rdp")
+        .map(|sub| {
+            [
+                "rdp_url",
+                "username",
+                "password",
+                "password_stdin",
+                "domain",
+                "width",
+                "height",
+                "security",
+                "strict_tls",
+                "share_dirs",
+            ]
+            .iter()
+            .any(|id| sub.value_source(id) == Some(ValueSource::CommandLine))
+        })
+        .unwrap_or(false);
+
     let explicit_min_confidence = is_cli("min_confidence");
 
     CliSources {
         explicit_browser_cli,
         explicit_vnc_cli,
+        explicit_rdp_cli,
         explicit_min_confidence,
     }
 }
@@ -705,6 +983,169 @@ fn vnc_command_to_request(action: VncCommands) -> uic::Result<SessionRequest> {
     })
 }
 
+fn rdp_mouse_button(right: bool, middle: bool) -> RdpMouseButton {
+    if right {
+        RdpMouseButton::Right
+    } else if middle {
+        RdpMouseButton::Middle
+    } else {
+        RdpMouseButton::Left
+    }
+}
+
+fn rdp_command_to_request(action: RdpCommands) -> uic::Result<SessionRequest> {
+    Ok(match action {
+        RdpCommands::Screenshot {
+            out,
+            quality,
+            refresh,
+        } => SessionRequest::RdpScreenshot {
+            out: resolve_client_path(out),
+            quality,
+            refresh,
+        },
+        RdpCommands::Click {
+            target,
+            right,
+            middle,
+            double,
+        } => SessionRequest::RdpClick {
+            target,
+            button: rdp_mouse_button(right, middle),
+            double,
+        },
+        RdpCommands::ClickXy {
+            x,
+            y,
+            right,
+            middle,
+            double,
+        } => SessionRequest::RdpClickXy {
+            x,
+            y,
+            button: rdp_mouse_button(right, middle),
+            double,
+        },
+        RdpCommands::Move { x, y } => SessionRequest::RdpMove { x, y },
+        RdpCommands::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            right,
+            middle,
+        } => SessionRequest::RdpDrag {
+            x1,
+            y1,
+            x2,
+            y2,
+            button: rdp_mouse_button(right, middle),
+        },
+        RdpCommands::Scroll {
+            delta,
+            x,
+            y,
+            horizontal,
+        } => SessionRequest::RdpScroll {
+            delta,
+            x,
+            y,
+            horizontal,
+        },
+        RdpCommands::Type {
+            text,
+            text_stdin,
+            clear,
+            submit,
+        } => SessionRequest::RdpType {
+            text: read_text_or_stdin(text, text_stdin)?,
+            clear,
+            submit,
+        },
+        RdpCommands::Key { chord } => SessionRequest::RdpKey { chord },
+        RdpCommands::Resize { width, height } => SessionRequest::RdpResize { width, height },
+        RdpCommands::Assert { condition } => SessionRequest::RdpAssert { condition },
+        RdpCommands::Choose { question, options } => SessionRequest::RdpChoose {
+            question,
+            criteria: parse_criteria(options),
+        },
+        RdpCommands::Share { action } => match action {
+            RdpShareCommands::List => SessionRequest::RdpShareList,
+            RdpShareCommands::Add { path, name, create } => {
+                let abs = resolve_client_path(path);
+                if create {
+                    std::fs::create_dir_all(&abs)?;
+                }
+                SessionRequest::RdpShareAdd { path: abs, name }
+            }
+            RdpShareCommands::Remove { name } => SessionRequest::RdpShareRemove { name },
+        },
+        RdpCommands::Clipboard { action } => match action {
+            RdpClipboardCommands::Get => SessionRequest::RdpClipboardGet,
+            RdpClipboardCommands::Set { text, text_stdin } => SessionRequest::RdpClipboardSet {
+                text: read_text_or_stdin(text, text_stdin)?,
+            },
+            RdpClipboardCommands::Files => SessionRequest::RdpClipboardFiles,
+            RdpClipboardCommands::Download { out } => SessionRequest::RdpClipboardDownload {
+                out_dir: resolve_client_path(out),
+            },
+            RdpClipboardCommands::Stage { paths } => SessionRequest::RdpClipboardStage {
+                paths: paths.into_iter().map(resolve_client_path).collect(),
+            },
+        },
+        RdpCommands::Download {
+            remote_path,
+            out,
+            timeout_ms,
+        } => SessionRequest::RdpDownload {
+            remote_path,
+            out: resolve_client_path(out),
+            timeout_ms,
+        },
+        RdpCommands::Upload {
+            local_path,
+            remote_dir,
+            timeout_ms,
+        } => SessionRequest::RdpUpload {
+            local_path: resolve_client_path(local_path),
+            remote_dir,
+            timeout_ms,
+        },
+    })
+}
+
+fn read_password_stdin() -> uic::Result<String> {
+    use std::io::Read;
+    let mut buf = String::new();
+    std::io::stdin().read_to_string(&mut buf)?;
+    Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn build_rdp_config(args: &RdpConnectArgs, connect_timeout_ms: u64) -> uic::Result<RdpConfig> {
+    let security: RdpSecurity = args.security.parse()?;
+    let password = if args.password_stdin {
+        Some(read_password_stdin()?)
+    } else {
+        args.password.clone()
+    };
+    let mut shares = Vec::with_capacity(args.share_dirs.len());
+    for raw in &args.share_dirs {
+        shares.push(rdp_transfer::parse_share_spec(raw)?);
+    }
+    Ok(RdpConfig {
+        rdp_url: args.rdp_url.clone(),
+        username: args.username.clone(),
+        password,
+        domain: args.domain.clone(),
+        width: args.width,
+        height: args.height,
+        security,
+        strict_tls: args.strict_tls,
+        connect_timeout: Duration::from_millis(connect_timeout_ms),
+        shares,
+    })
+}
+
 async fn run_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
     match &cli.command {
         Commands::Session { .. } => {
@@ -733,6 +1174,9 @@ async fn run_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
         }
         Commands::Vnc { .. } => {
             return run_vnc_cli(cli, sources).await;
+        }
+        Commands::Rdp { .. } => {
+            return run_rdp_cli(cli, sources).await;
         }
         Commands::Olo { .. } => {
             return run_olo_cli(cli).await;
@@ -820,6 +1264,7 @@ async fn run_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
         Commands::Session { .. }
         | Commands::Shell { .. }
         | Commands::Vnc { .. }
+        | Commands::Rdp { .. }
         | Commands::Olo { .. } => unreachable!(),
     };
 
@@ -920,6 +1365,76 @@ async fn run_vnc_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
     render_response(resp, false, false, as_json)
 }
 
+async fn run_rdp_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
+    let min_conf_override = if sources.explicit_min_confidence {
+        Some(cli.min_confidence)
+    } else {
+        None
+    };
+    let as_json = cli.json;
+    let no_session = cli.no_session;
+    let explicit_session = cli.session.clone();
+    let default_min_conf = cli.min_confidence;
+    let connect_timeout_ms = cli.connect_timeout_ms;
+
+    let Commands::Rdp { connect, action } = cli.command else {
+        unreachable!()
+    };
+
+    let target_session: Option<String> = if no_session {
+        None
+    } else if let Some(explicit) = explicit_session {
+        Some(explicit)
+    } else if !sources.explicit_rdp_cli && session::ping_session(DEFAULT_RDP_SESSION).await {
+        Some(DEFAULT_RDP_SESSION.to_string())
+    } else {
+        None
+    };
+
+    if target_session.is_none()
+        && connect.password_stdin
+        && matches!(
+            action,
+            RdpCommands::Type {
+                text_stdin: true,
+                ..
+            } | RdpCommands::Clipboard {
+                action: RdpClipboardCommands::Set {
+                    text_stdin: true,
+                    ..
+                }
+            }
+        )
+    {
+        return Err(UicError::Config(
+            "cannot combine --password-stdin and --text-stdin in a single one-shot command; start a session with `uic session start --rdp --password-stdin` or set UIC_RDP_PASSWORD".into(),
+        ));
+    }
+
+    let req = rdp_command_to_request(action)?;
+    let mut env = SessionEnvelope::from_env(req);
+    env.min_confidence = min_conf_override;
+
+    let resp = if let Some(session_name) = target_session {
+        session::send_request(&session_name, env).await?
+    } else {
+        let rdp_cfg = build_rdp_config(&connect, connect_timeout_ms)?;
+        let client = RdpClient::connect(rdp_cfg).await?;
+        let mut backend = SessionBackend::Rdp {
+            client,
+            default_min_confidence: default_min_conf,
+        };
+        let meta = backend.metadata("oneshot-rdp", PathBuf::new(), PathBuf::new(), 0);
+        let resp = backend.execute(env, &meta).await;
+        if let SessionBackend::Rdp { client, .. } = backend {
+            let _ = client.disconnect().await;
+        }
+        resp
+    };
+
+    render_response(resp, false, false, as_json)
+}
+
 async fn run_session_command(
     action: SessionCommands,
     browser_cfg: BrowserConfig,
@@ -938,22 +1453,29 @@ async fn run_session_command(
             vnc,
             vnc_url,
             host,
+            rdp,
+            rdp_args,
         } => {
-            let session_name = name
-                .or(global_session)
-                .unwrap_or_else(|| {
-                    if vnc {
-                        DEFAULT_VNC_SESSION.to_string()
-                    } else {
-                        DEFAULT_BROWSER_SESSION.to_string()
-                    }
-                });
+            let session_name = name.or(global_session).unwrap_or_else(|| {
+                if vnc {
+                    DEFAULT_VNC_SESSION.to_string()
+                } else if rdp {
+                    DEFAULT_RDP_SESSION.to_string()
+                } else {
+                    DEFAULT_BROWSER_SESSION.to_string()
+                }
+            });
 
             if foreground {
                 let target = if vnc {
                     ServeTarget::Vnc {
                         vnc_url,
                         host,
+                        min_confidence,
+                    }
+                } else if rdp {
+                    ServeTarget::Rdp {
+                        rdp_cfg: build_rdp_config(&rdp_args, connect_timeout_ms)?,
                         min_confidence,
                     }
                 } else {
@@ -985,7 +1507,7 @@ async fn run_session_command(
                 connect_timeout_ms.to_string(),
             ];
 
-            if !vnc {
+            if !vnc && !rdp {
                 if browser_cfg.auto_connect {
                     args.push("--auto-connect".into());
                 }
@@ -1026,6 +1548,9 @@ async fn run_session_command(
             args.push(session_name.clone());
             args.push("--idle-timeout".into());
             args.push(idle_timeout.to_string());
+
+            let mut stdin_secret: Option<String> = None;
+
             if vnc {
                 args.push("--vnc".into());
                 args.push("--vnc-url".into());
@@ -1034,13 +1559,63 @@ async fn run_session_command(
                     args.push("--host".into());
                     args.push(h);
                 }
+            } else if rdp {
+                // Validate security mode early before spawning daemon
+                let sec: RdpSecurity = rdp_args.security.parse()?;
+                let parsed = rdp::parse_rdp_url(&rdp_args.rdp_url)?;
+                let eff_username = rdp_args
+                    .username
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or(parsed.username.clone());
+                let eff_domain = rdp_args
+                    .domain
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or(parsed.domain.clone());
+                let eff_password = if rdp_args.password_stdin {
+                    Some(read_password_stdin()?)
+                } else {
+                    rdp_args.password.clone().or(parsed.password.clone())
+                };
+
+                args.push("--rdp".into());
+                args.push("--rdp-url".into());
+                args.push(parsed.sanitized_endpoint());
+                if let Some(u) = eff_username {
+                    args.push("--username".into());
+                    args.push(u);
+                }
+                if let Some(d) = eff_domain {
+                    args.push("--domain".into());
+                    args.push(d);
+                }
+                args.push("--width".into());
+                args.push(rdp_args.width.to_string());
+                args.push("--height".into());
+                args.push(rdp_args.height.to_string());
+                args.push("--security".into());
+                args.push(sec.as_str().into());
+                if rdp_args.strict_tls {
+                    args.push("--strict-tls".into());
+                }
+                for raw_share in &rdp_args.share_dirs {
+                    let spec = rdp_transfer::parse_share_spec(raw_share)?;
+                    args.push("--share-dir".into());
+                    args.push(format!("{}={}", spec.name, spec.path.display()));
+                }
+                if let Some(pw) = eff_password {
+                    args.push("--password-stdin".into());
+                    stdin_secret = Some(pw);
+                }
             }
 
-            let status = session::spawn_background_session(
+            let status = session::spawn_background_session_with_stdin(
                 &session_name,
                 args,
                 replace,
                 Duration::from_millis(connect_timeout_ms),
+                stdin_secret,
             )
             .await?;
             print_result(&status, as_json);
@@ -1053,11 +1628,18 @@ async fn run_session_command(
             vnc,
             vnc_url,
             host,
+            rdp,
+            rdp_args,
         } => {
             let target = if vnc {
                 ServeTarget::Vnc {
                     vnc_url,
                     host,
+                    min_confidence,
+                }
+            } else if rdp {
+                ServeTarget::Rdp {
+                    rdp_cfg: build_rdp_config(&rdp_args, connect_timeout_ms)?,
                     min_confidence,
                 }
             } else {
@@ -1157,16 +1739,32 @@ async fn run_shell_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
         None
     };
 
-    let (jsonl, direct, use_vnc, vnc_url, host) = match &cli.command {
+    let (jsonl, direct, use_vnc, vnc_url, host, use_rdp, rdp_args) = match &cli.command {
         Commands::Shell {
             jsonl,
             direct,
             vnc,
             vnc_url,
             host,
-        } => (*jsonl, *direct, *vnc, vnc_url.clone(), host.clone()),
+            rdp,
+            rdp_args,
+        } => (
+            *jsonl,
+            *direct,
+            *vnc,
+            vnc_url.clone(),
+            host.clone(),
+            *rdp,
+            rdp_args.clone(),
+        ),
         _ => unreachable!(),
     };
+
+    if use_rdp && rdp_args.password_stdin {
+        return Err(UicError::Config(
+            "cannot use --password-stdin with `uic shell` because stdin carries shell commands; set UIC_RDP_PASSWORD or start a persistent session with `uic session start --rdp --password-stdin` and use `uic session attach --name rdp`".into(),
+        ));
+    }
 
     let target = if !direct && !cli.no_session {
         if let Some(explicit) = &cli.session {
@@ -1178,7 +1776,10 @@ async fn run_shell_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
             Some(ShellTarget::Remote(explicit.clone()))
         } else if use_vnc && session::ping_session(DEFAULT_VNC_SESSION).await {
             Some(ShellTarget::Remote(DEFAULT_VNC_SESSION.to_string()))
+        } else if use_rdp && session::ping_session(DEFAULT_RDP_SESSION).await {
+            Some(ShellTarget::Remote(DEFAULT_RDP_SESSION.to_string()))
         } else if !use_vnc
+            && !use_rdp
             && !sources.explicit_browser_cli
             && session::ping_session(DEFAULT_BROWSER_SESSION).await
         {
@@ -1202,6 +1803,18 @@ async fn run_shell_cli(cli: Cli, sources: CliSources) -> uic::Result<()> {
                     default_min_confidence: cli.min_confidence,
                 };
                 let meta = backend.metadata("shell-vnc", PathBuf::new(), PathBuf::new(), 0);
+                ShellTarget::Local {
+                    backend: Box::new(backend),
+                    meta,
+                }
+            } else if use_rdp {
+                let rdp_cfg = build_rdp_config(&rdp_args, cli.connect_timeout_ms)?;
+                let client = RdpClient::connect(rdp_cfg).await?;
+                let backend = SessionBackend::Rdp {
+                    client,
+                    default_min_confidence: cli.min_confidence,
+                };
+                let meta = backend.metadata("shell-rdp", PathBuf::new(), PathBuf::new(), 0);
                 ShellTarget::Local {
                     backend: Box::new(backend),
                     meta,
@@ -1334,7 +1947,9 @@ async fn run_shell_loop(
                      select <target> <option>, scroll [delta_y], key <key>, assert <cond>, \
                      wait-for <cond>, choose <q> -o k=v, inspect [--screenshot-out path], \
                      screenshot -o <path> [--annotate], eval <js>, run <recipe>, \
-                     tabs, tab new|select|close, vnc <action>, status, exit"
+                     tabs, tab new|select|close, vnc <action>, \
+                     rdp <screenshot|click|click-xy|move|drag|scroll|type|key|resize|assert|choose|share|clipboard|download|upload>, \
+                     status, exit"
                 );
                 continue;
             }
@@ -1409,6 +2024,7 @@ async fn run_shell_loop(
                 TabCommands::Close { selector } => SessionRequest::TabClose { selector },
             }),
             ShellCommands::Vnc { action } => vnc_command_to_request(action),
+            ShellCommands::Rdp { action } => rdp_command_to_request(action),
         };
 
         let req = match req_res {
@@ -1501,6 +2117,7 @@ fn print_session_status_human(s: &SessionStatus) {
     let kind = match s.metadata.kind {
         session::SessionKind::Browser => "browser",
         session::SessionKind::Vnc => "vnc",
+        session::SessionKind::Rdp => "rdp",
     };
     let owner = if s.metadata.owns_browser {
         "managed"
@@ -1525,6 +2142,20 @@ fn print_session_status_human(s: &SessionStatus) {
             vn,
             s.vnc_width.unwrap_or(0),
             s.vnc_height.unwrap_or(0)
+        );
+    }
+    if let Some(rw) = s.rdp_width {
+        let user = s
+            .rdp_username
+            .as_deref()
+            .map(|u| format!(" user={u}"))
+            .unwrap_or_default();
+        println!("  rdp={}x{}{user}", rw, s.rdp_height.unwrap_or(0));
+    }
+    for sh in &s.rdp_shares {
+        println!(
+            "  share={} ({}) -> {} [{:?}]",
+            sh.name, sh.unc_path, sh.local_path, sh.status
         );
     }
     println!(

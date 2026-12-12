@@ -3,9 +3,9 @@ name = "uic"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Fast, minimal, UI-change-resilient browser and VNC control CLI powered by Chrome CDP and the Gemini Decisions API"
+description = "Fast, minimal, UI-change-resilient browser, VNC, RDP, and Olo control CLI powered by Chrome CDP and the Gemini Decisions API"
 repository = "https://github.com/xeb/uic"
-keywords = ["browser", "automation", "cdp", "vnc", "gemini"]
+keywords = ["browser", "automation", "cdp", "vnc", "rdp", "gemini"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
@@ -13,6 +13,21 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+ironrdp-cliprdr = "0.9"
+ironrdp-connector = "0.12"
+ironrdp-core = "0.3"
+ironrdp-displaycontrol = "0.11"
+ironrdp-dvc = "0.10"
+ironrdp-graphics = "0.11"
+ironrdp-input = "0.9"
+ironrdp-pdu = "0.11"
+ironrdp-rdpdr = "0.9"
+ironrdp-rdpdr-native = "0.9"
+ironrdp-rdpsnd = "0.11"
+ironrdp-session = "0.14"
+ironrdp-svc = "0.10"
+ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+ironrdp-tokio = { version = "0.12", features = ["reqwest-rustls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,4 +38,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "ne
 tokio-tungstenite = "0.24"
 
 [dev-dependencies]
+ironrdp-acceptor = "0.12"
+rcgen = "0.13"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+x509-cert = "0.3"

@@ -39,6 +39,9 @@ pub enum UicError {
     #[error("Olo IPC error: {0}")]
     Olo(String),
 
+    #[error("RDP protocol error: {0}")]
+    Rdp(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

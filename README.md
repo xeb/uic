@@ -1,13 +1,13 @@
 # `uic` — Fast, Session-Based, Resilient UI Control CLI
 
-A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser (via CDP), a native **[Olo Desktop](https://olo-desktop.com/)** session (via local Wayland compositor IPC & AccessKit widget trees), or any remote desktop (via VNC/RFB 3.8) using the **Gemini Decisions API (`gemini-decision-1`)**.
+A minimal, pure-Rust CLI and library for controlling a local **Chrome** browser (via CDP), a native **[Olo Desktop](https://olo-desktop.com/)** session (via local Wayland compositor IPC & AccessKit widget trees), or any remote desktop (via **RDP** with TLS + NLA/CredSSP or **VNC/RFB 3.8**) using the **Gemini Decisions API (`gemini-decision-1`)**.
 
 For AI coding agents: see [llms.txt](llms.txt) for a complete, machine-friendly CLI, JSONL, recipe, and IPC reference.
 
 ## Why `gemini-decision-1`?
 - **Speed (~150–250ms):** Single forward pass, **0 output tokens**, no JSON generation or prose parsing.
 - **UI-Change Resilience:** Zero hardcoded CSS/XPath selectors. Every step extracts live visible actionable DOM + Shadow DOM + iframe elements, overlays Set-of-Mark badges `[1]..[N]` in-memory onto a JPEG screenshot (zero DOM mutation), and evaluates `target` (`choice`) + `blocked` (`noul`) in one request.
-- **Session-First Architecture:** Keeps a **single persistent browser-level CDP WebSocket** (or VNC connection) alive across CLI calls via a lightweight local Unix-socket daemon (`uic session start`) or interactive/JSONL shell (`uic shell`). Works cleanly with Chrome's `chrome://inspect/#remote-debugging` toggle (which returns 404 on `/json/list` and prompts on every new WebSocket connection) with **only one approval prompt per session**.
+- **Session-First Architecture:** Keeps a **single persistent browser-level CDP WebSocket** (or VNC/RDP connection) alive across CLI calls via a lightweight local Unix-socket daemon (`uic session start`) or interactive/JSONL shell (`uic shell`). Works cleanly with Chrome's `chrome://inspect/#remote-debugging` toggle (which returns 404 on `/json/list` and prompts on every new WebSocket connection) with **only one approval prompt per session**.
 - **Calibrated Confidence:** Low-confidence decisions automatically escalate fidelity, scroll, dismiss blocking modals, or fail cleanly rather than mis-clicking.
 - **Pure Rust Dependencies:** Zero native C/OpenSSL library dependencies, zero Node/Python runtimes — only standard crates from crates.io.
 
@@ -72,7 +72,7 @@ printf '{"op":"open","url":"https://example.com"}\n{"op":"eval","expression":"do
   | ./target/release/uic shell --jsonl --direct --auto-connect
 ```
 
-### 3. Persistent VNC Sessions & One-Shot Mode
+### 3. Persistent VNC & RDP Sessions (and One-Shot Mode)
 
 ```bash
 # Persistent VNC session (holds one TCP/WebSocket RFB 3.8 connection across calls)
@@ -81,6 +81,34 @@ printf '{"op":"open","url":"https://example.com"}\n{"op":"eval","expression":"do
 ./target/release/uic vnc click "System Settings icon"
 ./target/release/uic vnc type "hello" --clear --submit
 ./target/release/uic session stop --name vnc
+
+# Persistent RDP session (TLS + NLA/CredSSP via IronRDP; password piped over stdin, never in argv/logs)
+# Optional repeatable --share-dir [NAME=]PATH redirects local folders as \\tsclient\<name>
+printf '%s' "$RDP_PASSWORD" | ./target/release/uic session start --rdp \
+  --rdp-url rdp://10.0.0.5:3389 -u alice --password-stdin --width 1280 --height 720 \
+  --share-dir transfer=/tmp/rdp-transfer
+./target/release/uic rdp screenshot -o /tmp/windows.png
+./target/release/uic rdp click "Start button"
+./target/release/uic rdp click-xy 640 360 --right
+./target/release/uic rdp drag 100 100 400 300
+./target/release/uic rdp scroll 3 --x 640 --y 360
+./target/release/uic rdp type "hello world" --clear --submit
+./target/release/uic rdp key Win+R
+./target/release/uic rdp resize 1920 1080
+./target/release/uic rdp assert "Notepad window is open"
+
+# RDP file transfer & clipboard controls (RDPDR \\tsclient\<name> + CLIPRDR)
+./target/release/uic rdp share list
+./target/release/uic rdp share add /tmp/inbox --name inbox
+./target/release/uic rdp share remove inbox
+./target/release/uic rdp clipboard get
+./target/release/uic rdp clipboard set "copied text"
+./target/release/uic rdp clipboard files
+./target/release/uic rdp clipboard download -o /tmp/from-remote
+./target/release/uic rdp clipboard stage /tmp/report.pdf
+./target/release/uic rdp download 'C:\Users\alice\Documents\report.xlsx' -o /tmp/report.xlsx
+./target/release/uic rdp upload /tmp/report.pdf 'C:\Users\alice\Desktop'
+./target/release/uic session stop --name rdp
 
 # One-shot mode still works anytime (pass --no-session to bypass an active default session)
 ./target/release/uic --no-session --url https://example.com inspect
@@ -144,13 +172,21 @@ steps:
 | `UIC_CHROME_PATH` | Explicit path to the Chrome executable |
 | `UIC_VNC_URL` | Default VNC endpoint (`vnc://host:port` or `ws://...`) |
 | `UIC_VNC_HOST` | Optional `host` query parameter for WebSocket VNC proxies |
+| `UIC_RDP_URL` | Default RDP endpoint (`rdp://host:port` or `host:port`) |
+| `UIC_RDP_USERNAME` | Default RDP username (supports `DOMAIN\user` or `user@domain.com`) |
+| `UIC_RDP_PASSWORD` | Default RDP password (prefer `--password-stdin` when starting sessions) |
+| `UIC_RDP_DOMAIN` | Optional RDP Windows/AD domain |
+| `UIC_RDP_WIDTH` / `UIC_RDP_HEIGHT` | Default RDP desktop dimensions (default: `1280` x `720`) |
+| `UIC_RDP_SECURITY` | RDP security protocol: `auto` (NLA with TLS fallback), `nla`, or `tls` |
+| `UIC_RDP_STRICT_TLS` | Enforce strict TLS certificate chain & hostname verification (`true`/`false`) |
 | `UIC_OLO_SOCKET` | Optional explicit path to Olo compositor socket (`olo-wayland-*.sock`) |
 
 ## Integration Tests
 
 ```bash
 # Fast deterministic tests (unit tests, real Chrome + CDP + DOM/Vision + Mock Decisions API,
-# persistent browser/VNC sessions, 404 /json/list single-WS proxy, tab management, and JSONL shell)
+# persistent browser/VNC/RDP sessions, TLS+NLA CredSSP RDP server, 404 /json/list single-WS proxy,
+# tab management, and JSONL shell)
 cargo test
 
 # Live E2E tests against real gemini-decision-1 (includes UI drift + latency breakdown)

@@ -15,6 +15,8 @@ use crate::browser::{BrowserConfig, BrowserHandle};
 use crate::decisions::DecisionsClient;
 use crate::dom;
 use crate::error::{Result, UicError};
+use crate::rdp::{RdpClient, RdpConfig, RdpMouseButton};
+use crate::rdp_transfer::RdpShareInfo;
 use crate::recipe::Recipe;
 use crate::tasks::{TaskConfig, TaskRunner};
 use crate::vision;
@@ -22,12 +24,14 @@ use crate::vnc::VncClient;
 
 pub const DEFAULT_BROWSER_SESSION: &str = "default";
 pub const DEFAULT_VNC_SESSION: &str = "vnc";
+pub const DEFAULT_RDP_SESSION: &str = "rdp";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
     Browser,
     Vnc,
+    Rdp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +68,14 @@ pub struct SessionStatus {
     pub vnc_width: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vnc_height: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_width: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_height: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdp_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdp_shares: Vec<RdpShareInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +115,18 @@ fn default_true() -> bool {
 
 fn default_screenshot_quality() -> u8 {
     80
+}
+
+fn default_rdp_quality() -> u8 {
+    85
+}
+
+fn default_rdp_scroll() -> i32 {
+    3
+}
+
+fn default_rdp_transfer_timeout_ms() -> u64 {
+    120_000
 }
 
 fn default_timeout_ms() -> u64 {
@@ -217,6 +241,105 @@ pub enum SessionRequest {
         question: String,
         criteria: BTreeMap<String, String>,
     },
+
+    // RDP operations
+    RdpScreenshot {
+        out: PathBuf,
+        #[serde(default = "default_rdp_quality")]
+        quality: u8,
+        #[serde(default)]
+        refresh: bool,
+    },
+    RdpClick {
+        target: String,
+        #[serde(default)]
+        button: RdpMouseButton,
+        #[serde(default)]
+        double: bool,
+    },
+    RdpClickXy {
+        x: u16,
+        y: u16,
+        #[serde(default)]
+        button: RdpMouseButton,
+        #[serde(default)]
+        double: bool,
+    },
+    RdpMove {
+        x: u16,
+        y: u16,
+    },
+    RdpDrag {
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        #[serde(default)]
+        button: RdpMouseButton,
+    },
+    RdpScroll {
+        #[serde(default = "default_rdp_scroll")]
+        delta: i32,
+        #[serde(default)]
+        x: Option<u16>,
+        #[serde(default)]
+        y: Option<u16>,
+        #[serde(default)]
+        horizontal: bool,
+    },
+    RdpType {
+        text: String,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        submit: bool,
+    },
+    RdpKey {
+        chord: String,
+    },
+    RdpResize {
+        width: u16,
+        height: u16,
+    },
+    RdpAssert {
+        condition: String,
+    },
+    RdpChoose {
+        question: String,
+        criteria: BTreeMap<String, String>,
+    },
+    RdpShareList,
+    RdpShareAdd {
+        path: PathBuf,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RdpShareRemove {
+        name: String,
+    },
+    RdpClipboardGet,
+    RdpClipboardSet {
+        text: String,
+    },
+    RdpClipboardFiles,
+    RdpClipboardDownload {
+        out_dir: PathBuf,
+    },
+    RdpClipboardStage {
+        paths: Vec<PathBuf>,
+    },
+    RdpDownload {
+        remote_path: String,
+        out: PathBuf,
+        #[serde(default = "default_rdp_transfer_timeout_ms")]
+        timeout_ms: u64,
+    },
+    RdpUpload {
+        local_path: PathBuf,
+        remote_dir: String,
+        #[serde(default = "default_rdp_transfer_timeout_ms")]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +437,7 @@ impl SessionError {
             UicError::Timeout(m) => Self::simple("timeout", m),
             UicError::Config(m) => Self::simple("config", m),
             UicError::Olo(m) => Self::simple("olo", m),
+            UicError::Rdp(m) => Self::simple("rdp", m),
             UicError::Io(ioe) => Self::simple("io", &ioe.to_string()),
         }
     }
@@ -349,6 +473,8 @@ impl SessionError {
             },
             "timeout" => UicError::Timeout(self.message),
             "config" => UicError::Config(self.message),
+            "olo" => UicError::Olo(self.message),
+            "rdp" => UicError::Rdp(self.message),
             "io" => UicError::Io(std::io::Error::other(self.message)),
             _ => UicError::Browser(self.message),
         }
@@ -358,9 +484,17 @@ impl SessionError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum StartupMessage {
-    Status { message: String },
-    Ready { status: Box<SessionStatus> },
-    Error { message: String },
+    Status {
+        message: String,
+    },
+    Ready {
+        status: Box<SessionStatus>,
+    },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<SessionError>,
+    },
 }
 
 pub fn validate_session_name(name: &str) -> Result<&str> {
@@ -446,6 +580,10 @@ pub enum SessionBackend {
         host: Option<String>,
         default_min_confidence: f64,
     },
+    Rdp {
+        client: RdpClient,
+        default_min_confidence: f64,
+    },
 }
 
 impl SessionBackend {
@@ -453,6 +591,7 @@ impl SessionBackend {
         match self {
             SessionBackend::Browser { .. } => SessionKind::Browser,
             SessionBackend::Vnc { .. } => SessionKind::Vnc,
+            SessionBackend::Rdp { .. } => SessionKind::Rdp,
         }
     }
 
@@ -486,6 +625,17 @@ impl SessionBackend {
                 browser_level: None,
                 owns_browser: false,
             },
+            SessionBackend::Rdp { client, .. } => SessionMetadata {
+                name: name.to_string(),
+                kind: SessionKind::Rdp,
+                pid: std::process::id(),
+                socket_path,
+                log_path,
+                started_at_unix,
+                endpoint: client.endpoint().to_string(),
+                browser_level: None,
+                owns_browser: false,
+            },
         }
     }
 
@@ -507,6 +657,10 @@ impl SessionBackend {
                     vnc_name: None,
                     vnc_width: None,
                     vnc_height: None,
+                    rdp_width: None,
+                    rdp_height: None,
+                    rdp_username: None,
+                    rdp_shares: Vec::new(),
                 }
             }
             SessionBackend::Vnc { client, .. } => SessionStatus {
@@ -520,6 +674,26 @@ impl SessionBackend {
                 vnc_name: Some(client.name.clone()),
                 vnc_width: Some(client.width),
                 vnc_height: Some(client.height),
+                rdp_width: None,
+                rdp_height: None,
+                rdp_username: None,
+                rdp_shares: Vec::new(),
+            },
+            SessionBackend::Rdp { client, .. } => SessionStatus {
+                metadata: meta.clone(),
+                uptime_secs,
+                alive: !client.is_disconnected(),
+                active_target_id: None,
+                current_url: None,
+                current_title: None,
+                tab_count: None,
+                vnc_name: None,
+                vnc_width: None,
+                vnc_height: None,
+                rdp_width: Some(client.width()),
+                rdp_height: Some(client.height()),
+                rdp_username: client.username().map(ToString::to_string),
+                rdp_shares: client.share_list(),
             },
         }
     }
@@ -536,10 +710,15 @@ impl SessionBackend {
                 let st = self.status(meta).await;
                 SessionResponse::ok_ser(&st)
             }
-            SessionRequest::Stop => SessionResponse::ok_val(json!({
-                "stopped": true,
-                "name": meta.name,
-            })),
+            SessionRequest::Stop => {
+                if let SessionBackend::Rdp { client, .. } = self {
+                    let _ = client.disconnect().await;
+                }
+                SessionResponse::ok_val(json!({
+                    "stopped": true,
+                    "name": meta.name,
+                }))
+            }
             other => match self {
                 SessionBackend::Browser {
                     browser,
@@ -566,6 +745,20 @@ impl SessionBackend {
                         client,
                         vnc_url,
                         host.as_deref(),
+                        *default_min_confidence,
+                        other,
+                        env.min_confidence,
+                        env.decisions_api_key.as_deref(),
+                        env.decisions_endpoint.as_deref(),
+                    )
+                    .await
+                }
+                SessionBackend::Rdp {
+                    client,
+                    default_min_confidence,
+                } => {
+                    execute_rdp_request(
+                        client,
                         *default_min_confidence,
                         other,
                         env.min_confidence,
@@ -623,6 +816,34 @@ async fn execute_browser_request(
     ) {
         return SessionResponse::err(UicError::Config(
             "this is a browser session, not a VNC session (start one with `uic session start --vnc` or pass --session <vnc-session>)".into(),
+        ));
+    }
+    if matches!(
+        req,
+        SessionRequest::RdpScreenshot { .. }
+            | SessionRequest::RdpClick { .. }
+            | SessionRequest::RdpClickXy { .. }
+            | SessionRequest::RdpMove { .. }
+            | SessionRequest::RdpDrag { .. }
+            | SessionRequest::RdpScroll { .. }
+            | SessionRequest::RdpType { .. }
+            | SessionRequest::RdpKey { .. }
+            | SessionRequest::RdpResize { .. }
+            | SessionRequest::RdpAssert { .. }
+            | SessionRequest::RdpChoose { .. }
+            | SessionRequest::RdpShareList
+            | SessionRequest::RdpShareAdd { .. }
+            | SessionRequest::RdpShareRemove { .. }
+            | SessionRequest::RdpClipboardGet
+            | SessionRequest::RdpClipboardSet { .. }
+            | SessionRequest::RdpClipboardFiles
+            | SessionRequest::RdpClipboardDownload { .. }
+            | SessionRequest::RdpClipboardStage { .. }
+            | SessionRequest::RdpDownload { .. }
+            | SessionRequest::RdpUpload { .. }
+    ) {
+        return SessionResponse::err(UicError::Config(
+            "this is a browser session, not an RDP session (start one with `uic session start --rdp` or pass --session <rdp-session>)".into(),
         ));
     }
 
@@ -929,6 +1150,266 @@ async fn execute_vnc_request(
     }
 }
 
+async fn execute_rdp_request(
+    client: &RdpClient,
+    default_min_confidence: f64,
+    req: SessionRequest,
+    min_confidence: Option<f64>,
+    decisions_api_key: Option<&str>,
+    decisions_endpoint: Option<&str>,
+) -> SessionResponse {
+    let mc = min_confidence.unwrap_or(default_min_confidence);
+    match req {
+        SessionRequest::RdpScreenshot {
+            out,
+            quality,
+            refresh,
+        } => {
+            let frame = match client.capture_frame(refresh).await {
+                Ok(f) => f,
+                Err(e) => return SessionResponse::err(e),
+            };
+            let is_png = out
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+            let bytes = if is_png {
+                let mut buf = std::io::Cursor::new(Vec::with_capacity(65536));
+                if let Err(e) = frame.write_to(&mut buf, image::ImageFormat::Png) {
+                    return SessionResponse::err(UicError::Vision(format!(
+                        "failed to encode RDP PNG screenshot: {e}"
+                    )));
+                }
+                buf.into_inner()
+            } else {
+                match vision::encode_rgb_jpeg(&frame, quality) {
+                    Ok(j) => j,
+                    Err(e) => return SessionResponse::err(e),
+                }
+            };
+            if let Err(e) = std::fs::write(&out, &bytes) {
+                return SessionResponse::err(UicError::Io(e));
+            }
+            SessionResponse::ok_val(json!({
+                "url": client.endpoint(),
+                "width": frame.width(),
+                "height": frame.height(),
+                "bytes": bytes.len(),
+                "saved_to": out.display().to_string(),
+            }))
+        }
+        SessionRequest::RdpClick {
+            target,
+            button,
+            double,
+        } => {
+            let decisions =
+                match build_decisions_client(decisions_api_key, decisions_endpoint, true) {
+                    Ok(d) => d,
+                    Err(e) => return SessionResponse::err(e),
+                };
+            match client
+                .click_target(&decisions, &target, mc, button, double)
+                .await
+            {
+                Ok(out) => SessionResponse::ok_ser(&out),
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpClickXy {
+            x,
+            y,
+            button,
+            double,
+        } => match client.click_xy(x, y, button, double).await {
+            Ok(()) => SessionResponse::ok_val(json!({
+                "action": "click_xy",
+                "x": x,
+                "y": y,
+                "button": button,
+                "double": double,
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpMove { x, y } => match client.move_mouse(x, y).await {
+            Ok(()) => SessionResponse::ok_val(json!({ "action": "move", "x": x, "y": y })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpDrag {
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+        } => match client.drag(x1, y1, x2, y2, button).await {
+            Ok(()) => SessionResponse::ok_val(json!({
+                "action": "drag",
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "button": button,
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpScroll {
+            delta,
+            x,
+            y,
+            horizontal,
+        } => {
+            let pos = x.zip(y);
+            match client.scroll(delta, pos, horizontal).await {
+                Ok(()) => SessionResponse::ok_val(json!({
+                    "action": "scroll",
+                    "delta": delta,
+                    "horizontal": horizontal,
+                })),
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpType {
+            text,
+            clear,
+            submit,
+        } => match client.type_text(&text, clear, submit).await {
+            Ok(()) => SessionResponse::ok_val(json!({
+                "action": "type",
+                "clear": clear,
+                "submit": submit,
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpKey { chord } => match client.press_key_chord(&chord).await {
+            Ok(()) => SessionResponse::ok_val(json!({ "action": "key", "chord": chord })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpResize { width, height } => match client.resize(width, height).await {
+            Ok((w, h)) => SessionResponse::ok_val(json!({
+                "action": "resize",
+                "width": w,
+                "height": h,
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpAssert { condition } => {
+            let decisions =
+                match build_decisions_client(decisions_api_key, decisions_endpoint, true) {
+                    Ok(d) => d,
+                    Err(e) => return SessionResponse::err(e),
+                };
+            match client.assert_condition(&decisions, &condition).await {
+                Ok(out) => {
+                    if out.passed {
+                        SessionResponse::ok_ser(&out)
+                    } else {
+                        let err = UicError::AssertionFailed {
+                            condition: out.condition.clone(),
+                            probability: out.probability,
+                        };
+                        SessionResponse::err_with_data(&out, err)
+                    }
+                }
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpChoose { question, criteria } => {
+            let decisions =
+                match build_decisions_client(decisions_api_key, decisions_endpoint, true) {
+                    Ok(d) => d,
+                    Err(e) => return SessionResponse::err(e),
+                };
+            match client.choose(&decisions, &question, criteria).await {
+                Ok(out) => SessionResponse::ok_ser(&out),
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpShareList => {
+            let shares = client.share_list();
+            SessionResponse::ok_ser(&shares)
+        }
+        SessionRequest::RdpShareAdd { path, name } => {
+            match client.share_add(&path, name.as_deref()).await {
+                Ok(mut info) => {
+                    if let Ok(st) = client
+                        .wait_share_ready(info.device_id, Duration::from_secs(3))
+                        .await
+                    {
+                        info.status = st;
+                    }
+                    SessionResponse::ok_ser(&info)
+                }
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpShareRemove { name } => match client.share_remove(&name).await {
+            Ok(info) => SessionResponse::ok_val(json!({
+                "removed": true,
+                "share": info,
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpClipboardGet => match client.clipboard_get().await {
+            Ok(text) => SessionResponse::ok_val(json!({ "text": text })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpClipboardSet { text } => match client.clipboard_set(&text).await {
+            Ok(()) => SessionResponse::ok_val(json!({
+                "action": "clipboard_set",
+                "chars": text.chars().count(),
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpClipboardFiles => match client.clipboard_files().await {
+            Ok(files) => SessionResponse::ok_ser(&files),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpClipboardDownload { out_dir } => {
+            match client.clipboard_download(&out_dir).await {
+                Ok(out) => SessionResponse::ok_ser(&out),
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpClipboardStage { paths } => match client.clipboard_stage(&paths).await {
+            Ok(files) => SessionResponse::ok_val(json!({
+                "action": "clipboard_stage",
+                "files": files,
+            })),
+            Err(e) => SessionResponse::err(e),
+        },
+        SessionRequest::RdpDownload {
+            remote_path,
+            out,
+            timeout_ms,
+        } => {
+            match client
+                .download(&remote_path, &out, Duration::from_millis(timeout_ms))
+                .await
+            {
+                Ok(outcome) => SessionResponse::ok_ser(&outcome),
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        SessionRequest::RdpUpload {
+            local_path,
+            remote_dir,
+            timeout_ms,
+        } => {
+            match client
+                .upload(&local_path, &remote_dir, Duration::from_millis(timeout_ms))
+                .await
+            {
+                Ok(outcome) => SessionResponse::ok_ser(&outcome),
+                Err(e) => SessionResponse::err(e),
+            }
+        }
+        _ => SessionResponse::err(UicError::Config(
+            "this is an RDP session (use `uic rdp ...` or pass --session <other-session>)".into(),
+        )),
+    }
+}
+
 /// Configuration for running a session server (foreground or background daemon).
 pub enum ServeTarget {
     Browser {
@@ -939,6 +1420,10 @@ pub enum ServeTarget {
     Vnc {
         vnc_url: String,
         host: Option<String>,
+        min_confidence: f64,
+    },
+    Rdp {
+        rdp_cfg: RdpConfig,
         min_confidence: f64,
     },
 }
@@ -1018,6 +1503,7 @@ pub async fn serve_session(
         reporter
             .send(&StartupMessage::Error {
                 message: msg.clone(),
+                error: Some(SessionError::from_uic_error(&UicError::Config(msg.clone()))),
             })
             .await;
         return Err(UicError::Config(msg));
@@ -1081,6 +1567,18 @@ pub async fn serve_session(
                     default_min_confidence: min_confidence,
                 })
         }
+        ServeTarget::Rdp {
+            rdp_cfg,
+            min_confidence,
+        } => {
+            drop(status_tx);
+            RdpClient::connect(rdp_cfg)
+                .await
+                .map(|client| SessionBackend::Rdp {
+                    client,
+                    default_min_confidence: min_confidence,
+                })
+        }
     };
 
     let backend = match backend_res {
@@ -1089,6 +1587,7 @@ pub async fn serve_session(
             reporter
                 .send(&StartupMessage::Error {
                     message: e.to_string(),
+                    error: Some(SessionError::from_uic_error(&e)),
                 })
                 .await;
             return Err(e);
@@ -1102,6 +1601,7 @@ pub async fn serve_session(
             reporter
                 .send(&StartupMessage::Error {
                     message: err.to_string(),
+                    error: Some(SessionError::from_uic_error(&err)),
                 })
                 .await;
             return Err(err);
@@ -1147,10 +1647,14 @@ pub async fn serve_session(
         }
     }
 
-    // Grab an optional CDP handle for disconnect monitoring without holding the backend mutex
+    // Grab optional CDP / RDP handles for disconnect monitoring without holding the backend mutex
     let cdp_watch = match &backend {
         SessionBackend::Browser { browser, .. } => Some(browser.cdp.clone()),
-        SessionBackend::Vnc { .. } => None,
+        SessionBackend::Vnc { .. } | SessionBackend::Rdp { .. } => None,
+    };
+    let rdp_watch = match &backend {
+        SessionBackend::Rdp { client, .. } => Some(client.disconnect_handle()),
+        SessionBackend::Browser { .. } | SessionBackend::Vnc { .. } => None,
     };
 
     let backend = Arc::new(Mutex::new(backend));
@@ -1175,6 +1679,14 @@ pub async fn serve_session(
         let cdp_disc = async {
             if let Some(cdp) = &cdp_watch {
                 cdp.wait_disconnected().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let rdp_disc = async {
+            if let Some(rdp) = &rdp_watch {
+                rdp.wait_disconnected().await;
             } else {
                 std::future::pending::<()>().await;
             }
@@ -1220,6 +1732,10 @@ pub async fn serve_session(
             }
             _ = cdp_disc => {
                 eprintln!("CDP WebSocket disconnected; shutting down session '{}'", meta.name);
+                break;
+            }
+            _ = rdp_disc => {
+                eprintln!("RDP connection closed; shutting down session '{}'", meta.name);
                 break;
             }
             _ = idle_tick.tick(), if idle_dur.is_some() => {
@@ -1278,6 +1794,12 @@ async fn handle_ipc_connection(
             return;
         }
         SessionRequest::Stop => {
+            {
+                let guard = backend.lock().await;
+                if let SessionBackend::Rdp { client, .. } = &*guard {
+                    let _ = client.disconnect().await;
+                }
+            }
             let resp = SessionResponse::ok_val(json!({
                 "stopped": true,
                 "name": meta.name,
@@ -1322,6 +1844,18 @@ pub async fn spawn_background_session(
     serve_args: Vec<String>,
     replace: bool,
     connect_timeout: Duration,
+) -> Result<SessionStatus> {
+    spawn_background_session_with_stdin(name, serve_args, replace, connect_timeout, None).await
+}
+
+/// Same as [`spawn_background_session`], optionally piping a secret payload (such as an RDP
+/// password) to the daemon over stdin so it never appears in process arguments or files.
+pub async fn spawn_background_session_with_stdin(
+    name: &str,
+    serve_args: Vec<String>,
+    replace: bool,
+    connect_timeout: Duration,
+    stdin_secret: Option<String>,
 ) -> Result<SessionStatus> {
     let name = validate_session_name(name)?.to_string();
 
@@ -1387,7 +1921,12 @@ pub async fn spawn_background_session(
     cmd.args(&serve_args)
         .arg("--startup-sock")
         .arg(&startup_sock)
-        .stdin(Stdio::null())
+        .env_remove("UIC_RDP_PASSWORD")
+        .stdin(if stdin_secret.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_file_err));
 
@@ -1400,6 +1939,14 @@ pub async fn spawn_background_session(
     let mut child = cmd.spawn().map_err(|e| {
         UicError::Browser(format!("failed to spawn uic session daemon: {e}"))
     })?;
+
+    if let Some(secret) = stdin_secret {
+        if let Some(mut child_stdin) = child.stdin.take() {
+            let _ = child_stdin.write_all(secret.as_bytes()).await;
+            let _ = child_stdin.flush().await;
+            drop(child_stdin);
+        }
+    }
 
     let total_timeout = connect_timeout + Duration::from_secs(20);
     let deadline = tokio::time::sleep(total_timeout);
@@ -1455,8 +2002,10 @@ pub async fn spawn_background_session(
                                 StartupMessage::Ready { status } => {
                                     return Ok(*status);
                                 }
-                                StartupMessage::Error { message } => {
-                                    return Err(UicError::Browser(message));
+                                StartupMessage::Error { message, error } => {
+                                    return Err(error
+                                        .map(SessionError::into_uic_error)
+                                        .unwrap_or_else(|| UicError::Browser(message)));
                                 }
                             }
                         }

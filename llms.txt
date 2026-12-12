@@ -1,6 +1,6 @@
 # uic — UI Control CLI & Rust Library
 
-> Fast, pure-Rust, selector-free UI control CLI and library for AI agents. Drives **Chrome** (via CDP), **[Olo Desktop](https://olo-desktop.com/)** (via local Wayland compositor IPC & AccessKit widget trees), and any **VNC / RFB 3.8** desktop (over TCP or WebSocket), powered by the **Gemini Decisions API (`gemini-decision-1`)**.
+> Fast, pure-Rust, selector-free UI control CLI and library for AI agents. Drives **Chrome** (via CDP), **[Olo Desktop](https://olo-desktop.com/)** (via local Wayland compositor IPC & AccessKit widget trees), **RDP** desktops (TLS + NLA/CredSSP via IronRDP), and **VNC / RFB 3.8** desktops (over TCP or WebSocket), powered by the **Gemini Decisions API (`gemini-decision-1`)**.
 
 Repository: https://github.com/xeb/uic  
 License: MIT  
@@ -14,9 +14,10 @@ Binary: `uic` (pure Rust, zero Node/Python/OpenSSL runtime dependencies; beware 
 | --- | --- | --- | --- |
 | Web pages in Chrome | **Chrome CDP** (`uic open`, `click`, `type`, …) | ~150–250ms (`gemini-decision-1`) | Live DOM + Shadow DOM + cross-origin iframe extraction + in-memory Set-of-Mark `[1]..[N]` |
 | Native Olo Desktop apps | **Olo IPC** (`uic olo …`) | **0ms / $0** for `--role`/`--name` & `invoke`; ~200ms for natural-language `click` | Direct Unix sockets (`olo-wayland-*.sock` + `olo-menus-<pid>.sock`) AccessKit widget tree + Set-of-Mark + `Painted` settle detection |
+| Windows / Linux xrdp / GNOME Remote Desktop | **RDP** (`uic rdp …`) | ~300–500ms (2-stage grid); 0ms for `click-xy`/`type`/`key`/`share`/`clipboard`/`download`/`upload` | Pure-Rust IronRDP (TLS + NLA/CredSSP), RDPDR drive redirection (`\\tsclient\<name>`), CLIPRDR text & file transfer, MS-RDPEDISP resize, 2-stage visual grid |
 | Arbitrary macOS / Windows / X11 / Wayland desktop | **VNC** (`uic vnc …`) | ~300–500ms (2-stage grid) | RFB 3.8 over TCP or WebSocket + 2-stage coarse-to-fine visual grid |
 
-Prefer **Chrome CDP** for web content (even when Chrome runs inside Olo or VNC), **Olo IPC** for native Olo apps and window management, and **VNC** when no DOM or AccessKit tree is available.
+Prefer **Chrome CDP** for web content (even when Chrome runs inside Olo, RDP, or VNC), **Olo IPC** for native Olo apps and window management, and **RDP** or **VNC** when no DOM or AccessKit tree is available.
 
 ---
 
@@ -34,7 +35,7 @@ Required environment variable for vision / Decisions API calls (`click "<descrip
 export GEMINI_API_KEY="your-api-key"
 ```
 
-Deterministic commands (`uic olo windows|tree|menus|invoke|click --role --name|type|key|screenshot|wait-settled`, `uic open|tabs|eval|screenshot`, `uic vnc screenshot|click-xy|type|key`) do **not** require `GEMINI_API_KEY`.
+Deterministic commands (`uic olo windows|tree|menus|invoke|click --role --name|type|key|screenshot|wait-settled`, `uic open|tabs|eval|screenshot`, `uic rdp screenshot|click-xy|move|drag|scroll|type|key|resize|share|clipboard|download|upload`, `uic vnc screenshot|click-xy|type|key`) do **not** require `GEMINI_API_KEY`.
 
 ---
 
@@ -43,7 +44,7 @@ Deterministic commands (`uic olo windows|tree|menus|invoke|click --role --name|t
 Place global options before or after the subcommand:
 
 - `--json` — Pretty-printed JSON output (recommended for agents).
-- `--session <NAME>` (`UIC_SESSION`) — Target a named persistent session (auto-uses active `default` or `vnc` session if running).
+- `--session <NAME>` (`UIC_SESSION`) — Target a named persistent session (auto-uses active `default`, `vnc`, or `rdp` session if running).
 - `--no-session` — Bypass any running persistent session and execute one-shot.
 - `--auto-connect` — Attach to an already-running Chrome via `DevToolsActivePort` (works with `chrome://inspect/#remote-debugging`, which returns 404 on `/json/list` and prompts once per WebSocket).
 - `--cdp-url <URL>` (`UIC_CDP_URL`) — Attach to Chrome DevTools (`http://127.0.0.1:9222`, `ws://.../devtools/browser/...`, or path to `DevToolsActivePort`).
@@ -58,7 +59,7 @@ Place global options before or after the subcommand:
 
 ## 1. Persistent Sessions (`uic session`) & Piped Shell (`uic shell`)
 
-Sessions hold **one persistent browser-level CDP WebSocket** (or VNC connection) alive in a background Unix-socket daemon (`$XDG_RUNTIME_DIR/uic/`), avoiding repeated Chrome approval prompts and startup latency.
+Sessions hold **one persistent browser-level CDP WebSocket** (or VNC/RDP connection) alive in a background Unix-socket daemon (`$XDG_RUNTIME_DIR/uic/`), avoiding repeated Chrome approval prompts, RDP re-authentication, and startup latency.
 
 ```bash
 # Start a Chrome session
@@ -71,11 +72,16 @@ uic session start --name work --cdp-url http://127.0.0.1:9222
 uic session start --vnc --vnc-url vnc://127.0.0.1:5900
 uic session start --vnc --vnc-url ws://127.0.0.1:7440/ws --host localhost
 
+# Start an RDP session (defaults to session name "rdp"; password piped via stdin; optional --share-dir)
+printf '%s' "$RDP_PASSWORD" | uic session start --rdp \
+  --rdp-url rdp://10.0.0.5:3389 -u alice --password-stdin --width 1280 --height 720 \
+  --share-dir transfer=/tmp/rdp-transfer
+
 # Inspect / stop sessions (stopping an attached session leaves Chrome running)
 uic session list --json
 uic session status --json
 uic session stop
-uic session stop --name work
+uic session stop --name rdp
 uic session attach
 ```
 
@@ -91,7 +97,7 @@ printf '%s\n' \
   | uic shell --jsonl --direct --cdp-url http://127.0.0.1:9222
 ```
 
-Supported JSONL `op` values: `status`, `open`, `click`, `type`, `select`, `scroll`, `key`, `assert`, `wait_for`, `choose`, `run`, `inspect`, `screenshot`, `eval`, `tabs`, `tab_new`, `tab_select`, `tab_close`, `vnc_screenshot`, `vnc_click`, `vnc_click_xy`, `vnc_type`, `vnc_key`, `vnc_assert`, `vnc_choose`.
+Supported JSONL `op` values: `status`, `open`, `click`, `type`, `select`, `scroll`, `key`, `assert`, `wait_for`, `choose`, `run`, `inspect`, `screenshot`, `eval`, `tabs`, `tab_new`, `tab_select`, `tab_close`, `vnc_screenshot`, `vnc_click`, `vnc_click_xy`, `vnc_type`, `vnc_key`, `vnc_assert`, `vnc_choose`, `rdp_screenshot`, `rdp_click`, `rdp_click_xy`, `rdp_move`, `rdp_drag`, `rdp_scroll`, `rdp_type`, `rdp_key`, `rdp_resize`, `rdp_assert`, `rdp_choose`, `rdp_share_list`, `rdp_share_add`, `rdp_share_remove`, `rdp_clipboard_get`, `rdp_clipboard_set`, `rdp_clipboard_files`, `rdp_clipboard_download`, `rdp_clipboard_stage`, `rdp_download`, `rdp_upload`.
 
 ---
 
@@ -203,7 +209,115 @@ uic olo choose "Which keypad is open?" -o basic="Basic keypad" -o sci="Scientifi
 
 ---
 
-## 4. VNC Desktop Mode (`uic vnc`)
+## 4. RDP Desktop Mode & File Transfer (`uic rdp`)
+
+Controls any remote desktop over RDP using pure-Rust IronRDP:
+- **Transport & Auth:** TLS + NLA/CredSSP (`--security auto|nla|tls`, `auto` negotiates NLA when supported and falls back to TLS), `DOMAIN\user` / `DOMAIN/user` / `user@domain.com` parsing, `--password-stdin` (never persisted in logs or session metadata), and optional `--strict-tls`.
+- **Graphics & Input:** Continuous background `ActiveStage` PDU loop with `DeactivateAll` reactivation handling, fast-path & slow-path input fallback, Unicode typing (`--text-stdin`), XT/AT scancode chords, `MS-RDPEDISP` dynamic resize, and 2-stage visual grid targeting (`click`, `assert`, `choose`).
+- **Redirected Drives (`MS-RDPEFS` / RDPDR):** Mount local directories into Windows as `\\tsclient\<name>` at connect time (`--share-dir [NAME=]PATH`, repeatable) or dynamically at runtime (`uic rdp share add|remove|list`). Automatically negotiates companion `rdpsnd` so Windows activates `rdpdr`.
+- **Clipboard & File Streaming (`MS-RDPECLIP` / CLIPRDR):** Read/write remote text clipboard (`clipboard get|set`), list files copied on Windows (`clipboard files`), download copied files over chunked `FileContents` streams with path-traversal protection (`clipboard download`), and stage local files so `Ctrl+V` on Windows pastes them (`clipboard stage`).
+- **High-Level Windows File Transfer (`download` / `upload`):** Automates copying files or folders to/from Windows without manual Explorer navigation. `download` mounts a temporary sandboxed `RDPDR` share, executes a hidden PowerShell `Copy-Item` script stored on that share (avoiding `Win+R` length/quoting limits), unmounts cleanly, and automatically falls back to `CLIPRDR` (`Set-Clipboard -Path` + `clipboard download`) if server policy disables drive redirection.
+
+### Session & Desktop Control
+```bash
+# Recommended: start a persistent RDP session (single TCP+TLS+NLA connection reused across calls)
+# Pass repeatable --share-dir [NAME=]PATH to pre-mount local folders as \\tsclient\<name>
+printf '%s' "$RDP_PASSWORD" | uic session start --rdp \
+  --rdp-url rdp://10.0.0.5:3389 -u 'CORP\alice' --password-stdin \
+  --width 1280 --height 720 --share-dir transfer=/tmp/rdp-transfer
+
+# Screenshots (PNG if .png extension, otherwise JPEG; pass --refresh to request full redraw)
+uic rdp screenshot -o /tmp/desktop.png
+uic rdp screenshot -o /tmp/desktop.jpg --quality 85 --refresh
+
+# Visual targeting (Gemini Decisions API 2-stage coarse-to-fine grid) & deterministic input
+uic rdp click "Start button"
+uic rdp click "Desktop icon" --double
+uic rdp click-xy 640 360 --right
+uic rdp move 400 200
+uic rdp drag 100 100 500 350
+uic rdp scroll 3 --x 640 --y 360                 # positive = down, negative = up
+uic rdp scroll -2 --horizontal                   # positive = right, negative = left
+
+# Unicode typing (use --text-stdin for secrets) & XT/AT key chords
+uic rdp type "hello world" --clear --submit
+printf '%s' "$SECRET" | uic rdp type --text-stdin --submit
+uic rdp key Enter
+uic rdp key Win+R
+uic rdp key Ctrl+Shift+Esc
+uic rdp key Alt+F4
+
+# Dynamic display resize (MS-RDPEDISP) & visual checks
+uic rdp resize 1920 1080
+uic rdp assert "Notepad window is open" --json
+uic rdp choose "Screen state?" -o desktop="Desktop visible" -o locked="Lock screen" --json
+```
+
+### Redirected Drives (`uic rdp share`)
+```bash
+# List currently mounted \\tsclient\<name> shares and their status (pending | active | rejected)
+uic rdp share list --json
+
+# Hot-plug a local directory into the running Windows session as \\tsclient\inbox
+uic rdp share add /tmp/inbox --name inbox --json
+
+# Unmount a redirected share dynamically
+uic rdp share remove inbox --json
+```
+
+### Remote Clipboard & File Streaming (`uic rdp clipboard`)
+```bash
+# Read/write text over CLIPRDR (use --text-stdin for secrets)
+uic rdp clipboard get --json
+uic rdp clipboard set "paste me" --json
+printf '%s' "$SECRET" | uic rdp clipboard set --text-stdin --json
+
+# List files currently copied on Windows (e.g. after Ctrl+C in File Explorer)
+uic rdp clipboard files --json
+
+# Stream copied files/folders from Windows into a local directory over CLIPRDR
+uic rdp clipboard download -o /tmp/from-remote --json
+
+# Stage local file(s)/folder(s) onto the remote clipboard so Ctrl+V on Windows pastes them
+uic rdp clipboard stage /tmp/report.pdf /tmp/data.csv --json
+```
+
+### High-Level Windows Download & Upload (`uic rdp download` / `upload`)
+```bash
+# Download a file or entire folder from Windows (uses RDPDR, falls back to CLIPRDR if blocked)
+uic rdp download 'C:\Users\alice\Documents\report.xlsx' -o /tmp/report.xlsx --json
+uic rdp download 'D:\Shared\Exports' -o /tmp/exports/ --timeout-ms 180000 --json
+
+# Upload a local file or directory into a Windows folder (uses temporary sandboxed RDPDR share)
+uic rdp upload /tmp/report.pdf 'C:\Users\alice\Desktop' --json
+uic rdp upload /tmp/bundle-dir 'C:\Users\alice\Documents\Incoming' --timeout-ms 180000 --json
+
+# Stop persistent RDP session (sends graceful ShutdownRequest)
+uic session stop --name rdp
+```
+
+### RDP JSONL Shell Operations (`uic shell --jsonl`)
+```bash
+printf '%s\n' \
+  '{"op":"rdp_screenshot","out":"/tmp/s.png"}' \
+  '{"op":"rdp_share_list"}' \
+  '{"op":"rdp_share_add","path":"/tmp/inbox","name":"inbox"}' \
+  '{"op":"rdp_share_remove","name":"inbox"}' \
+  '{"op":"rdp_clipboard_get"}' \
+  '{"op":"rdp_clipboard_set","text":"hello"}' \
+  '{"op":"rdp_clipboard_files"}' \
+  '{"op":"rdp_clipboard_download","out_dir":"/tmp/clip"}' \
+  '{"op":"rdp_clipboard_stage","paths":["/tmp/report.pdf"]}' \
+  '{"op":"rdp_download","remote_path":"C:\\Users\\alice\\notes.txt","out":"/tmp/notes.txt","timeout_ms":120000}' \
+  '{"op":"rdp_upload","local_path":"/tmp/report.pdf","remote_dir":"C:\\Users\\alice\\Desktop","timeout_ms":120000}' \
+  | UIC_RDP_PASSWORD="$RDP_PASSWORD" uic shell --jsonl --direct --rdp --rdp-url rdp://10.0.0.5:3389 -u alice
+```
+
+Security modes (`--security`): `auto` (default: negotiates NLA/CredSSP when supported, falls back to TLS), `nla` (strict CredSSP/NLA only), `tls` (legacy TLS only). Pass `--strict-tls` to require platform-trusted TLS certificates instead of accepting self-signed RDP server certificates.
+
+---
+
+## 5. VNC Desktop Mode (`uic vnc`)
 
 Controls any remote desktop over RFB 3.8 (raw TCP `vnc://host:port` or WebSocket `ws://host:port/ws?host=id`).
 
@@ -220,7 +334,7 @@ uic vnc --vnc-url vnc://127.0.0.1:5900 choose "Screen state?" -o locked="Lock sc
 
 ---
 
-## 5. Multi-Step Recipes (`uic run`)
+## 6. Multi-Step Recipes (`uic run`)
 
 Execute declarative YAML or JSON workflows against Chrome CDP (`uic run workflow.yaml --json`).
 
@@ -264,6 +378,14 @@ Supported `action` values: `open`, `click`, `type` (`clear` default `true`, `sub
 | `UIC_CHROME_PATH` | Explicit Chrome binary path |
 | `UIC_VNC_URL` | Default VNC endpoint (`vnc://...` or `ws://...`) |
 | `UIC_VNC_HOST` | Optional `host` query parameter for WebSocket VNC proxies |
+| `UIC_RDP_URL` | Default RDP endpoint (`rdp://host:port` or `host:port`) |
+| `UIC_RDP_USERNAME` | Default RDP username (supports `DOMAIN\user` or `user@domain.com`) |
+| `UIC_RDP_PASSWORD` | Default RDP password (prefer `--password-stdin` for `session start --rdp`) |
+| `UIC_RDP_DOMAIN` | Optional Windows/AD domain name for RDP |
+| `UIC_RDP_WIDTH` | Requested RDP desktop width in pixels (default: `1280`) |
+| `UIC_RDP_HEIGHT` | Requested RDP desktop height in pixels (default: `720`) |
+| `UIC_RDP_SECURITY` | RDP security protocol: `auto` (default), `nla`, or `tls` |
+| `UIC_RDP_STRICT_TLS` | Enforce strict TLS certificate verification (`true`/`false`) |
 | `UIC_OLO_SOCKET` | Explicit path to Olo compositor socket (`olo-wayland-*.sock`) |
 | `OLO_SOCKET` | Standard Olo compositor socket env var (checked after `UIC_OLO_SOCKET`) |
 
@@ -272,10 +394,10 @@ Supported `action` values: `open`, `click`, `type` (`clear` default `true`, `sub
 ## Agent Best Practices & Exit Codes
 
 - **Exit codes:** `0` = success; `1` = operational/connection/target error; `2` = `assert` evaluated to `false` (condition not met).
-- **Never pass secrets in CLI arguments:** Always pipe passwords, API keys, or OTPs via `--text-stdin` (available on `uic type`, `uic olo type`, and `uic vnc type`) so they never appear in `argv`, process lists, or shell history.
+- **Never pass secrets in CLI arguments:** Always pipe passwords, API keys, or OTPs via `--text-stdin` (available on `uic type`, `uic olo type`, `uic rdp type`, `uic rdp clipboard set`, and `uic vnc type`) and `--password-stdin` (on `uic session start --rdp` / `uic rdp`) so they never appear in `argv`, process lists, session metadata, or shell history.
 - **Always pass `--json`** when parsing output programmatically.
 - **Inspect before acting on unfamiliar UIs:** Use `uic inspect --json` (Chrome) or `uic olo tree --json` / `uic olo menus --json` (Olo) to see exact available controls, then use deterministic `uic olo click --role ... --name ...` or `uic olo invoke ...` whenever possible.
-- **Library usage:** Add `uic` as a Rust crate dependency to access `UicSession`, `CdpClient`, `DecisionsClient`, `OloClient`, `VncClient`, `TaskRunner`, and `Recipe` directly from Rust.
+- **Library usage:** Add `uic` as a Rust crate dependency to access `UicSession`, `CdpClient`, `DecisionsClient`, `OloClient`, `RdpClient`, `VncClient`, `TaskRunner`, and `Recipe` directly from Rust.
 
 ---
 
@@ -283,6 +405,8 @@ Supported `action` values: `open`, `click`, `type` (`clear` default `true`, `sub
 
 - `src/main.rs` — CLI argument parser, subcommands, and `uic shell` REPL/JSONL loop
 - `src/olo.rs` — Native Olo Desktop IPC client (`olo-wayland-*.sock`, `olo-menus-<pid>.sock`), AccessKit Set-of-Mark, menu invocation, settle detection
+- `src/rdp.rs` — Pure-Rust IronRDP client (TLS + NLA/CredSSP, background ActiveStage PDU loop, Unicode + XT scancodes, MS-RDPEDISP resize, RDPDR/CLIPRDR integration & Windows transfer helpers)
+- `src/rdp_transfer.rs` — Multi-drive sandboxed `RDPDR` (`MS-RDPEFS`) backend and `CLIPRDR` (`MS-RDPECLIP`) text & file transfer backend
 - `src/cdp.rs` & `src/browser.rs` — Persistent Chrome DevTools Protocol client & `DevToolsActivePort` auto-attach
 - `src/dom.rs` — Shadow DOM + cross-origin iframe actionable element extractor
 - `src/vision.rs` — In-memory Set-of-Mark badge renderer & 2-stage coarse-to-fine grid overlay
